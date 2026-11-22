@@ -84,6 +84,43 @@ void main() {
     expect(items[3].coverStatusKnown, isFalse);
   });
 
+  test('completed remarks include supplied episode count when available',
+      () async {
+    final client = MacCmsClient(
+        fetcher: (_) async => jsonEncode({
+              'list': [
+                {
+                  'vod_id': 1,
+                  'vod_name': 'a',
+                  'vod_remarks': '已完结',
+                  'vod_total': 20
+                },
+                {
+                  'vod_id': 2,
+                  'vod_name': 'b',
+                  'vod_remarks': '完结',
+                  'vod_serial': 12
+                },
+                {'vod_id': 3, 'vod_name': 'c', 'vod_remarks': '已完结'},
+                {
+                  'vod_id': 4,
+                  'vod_name': 'd',
+                  'vod_remarks': '全24集 完结',
+                  'vod_total': 24
+                },
+                {
+                  'vod_id': 5,
+                  'vod_name': 'e',
+                  'vod_remarks': '未完结',
+                  'vod_total': 20
+                },
+              ]
+            }));
+    final items = await client.list(source);
+    expect(items.map((item) => item.coverStatus),
+        ['20集 · 已完结', '12集 · 已完结', '已完结', '全24集 完结', '未完结']);
+  });
+
   test('listPage sends category and page and parses pagination metadata',
       () async {
     late Uri requestedUri;

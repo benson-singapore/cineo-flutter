@@ -446,17 +446,24 @@ class MacCmsClient {
   String _coverStatus(Map<String, Object?> item) {
     final remarks = _string(item['vod_remarks']).trim();
     final complete = _string(item['vod_isend']).trim() == '1';
+    final total = int.tryParse(_string(item['vod_total']).trim());
+    final serial = int.tryParse(_string(item['vod_serial']).trim());
+    // A bare completion remark can be enriched only with a supplied count.
+    if (RegExp(r'^(?:已)?完[结結]$').hasMatch(remarks)) {
+      final count = total != null && total > 0
+          ? total
+          : (serial != null && serial > 0 ? serial : null);
+      return count == null ? remarks : '$count集 · 已完结';
+    }
     if (RegExp(r'\d+\s*[集话期]|完结|完結|更新|连载|連載').hasMatch(remarks)) {
       if (complete && !RegExp(r'完结|完結|更新|连载|連載').hasMatch(remarks)) {
         return '$remarks · 完结';
       }
       return remarks;
     }
-    final serial = int.tryParse(_string(item['vod_serial']).trim());
     if (serial != null && serial > 0) {
       return complete ? '$serial集 · 完结' : '更新至$serial集';
     }
-    final total = int.tryParse(_string(item['vod_total']).trim());
     if (total != null && total > 0) {
       return complete ? '共$total集 · 完结' : '共$total集';
     }
