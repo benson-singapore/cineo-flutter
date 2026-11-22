@@ -222,9 +222,15 @@ class _RatingBadge extends StatelessWidget {
 }
 
 (String, Color)? _typeBadgeFor(MediaItem media) {
-  final category = (media.category ?? '').trim().toLowerCase();
+  final sourceCategory = (media.category ?? '').trim();
+  final category = sourceCategory.toLowerCase();
   if (RegExp(r'短剧|短劇|微短剧|微短劇').hasMatch(category)) {
     return ('短剧', const Color(0xFFAD3862));
+  }
+  if (RegExp(
+          r'^(动作|動作|喜剧|喜劇|爱情|愛情|科幻|恐怖|剧情|劇情|战争|戰爭|记录|記錄|紀錄|纪录|伦理|倫理|悬疑|懸疑|犯罪|奇幻|冒险|冒險|历史|歷史|武侠|武俠|灾难|災難|惊悚|驚悚)片$')
+      .hasMatch(category)) {
+    return (sourceCategory, const Color(0xFF286AA0));
   }
   if (RegExp(r'电影|電影|影片|movie|film').hasMatch(category)) {
     return ('电影', const Color(0xFF286AA0));
