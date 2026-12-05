@@ -228,10 +228,12 @@ class _CineoShellState extends State<CineoShell> {
   @override
   void initState() {
     super.initState();
+    _refresh();
     unawaited(widget.hubSyncEngine
         .pullAndApply(trigger: 'launch_pull')
+        .catchError((_) {})
+        .then((_) => _refreshLocalHomeState())
         .catchError((_) {}));
-    _refresh();
     unawaited(_loadCoverMode());
     unawaited(_loadPlatformCapabilities());
   }
@@ -333,6 +335,14 @@ class _CineoShellState extends State<CineoShell> {
     }
   }
 
+  Future<void> _refreshLocalHomeState() async {
+    if (!mounted) return;
+    final revision = _refreshRevision;
+    final state = await _loadLocalHomeState();
+    if (!mounted || revision != _refreshRevision) return;
+    setState(() => _applyLocalLibraryState(state));
+  }
+
   Future<_LocalHomeState> _loadLocalHomeState() async {
     final results = await Future.wait([
       widget.repository.cachedHomeCategoryRails(),
@@ -405,6 +415,10 @@ class _CineoShellState extends State<CineoShell> {
   void _applyLocalHomeState(_LocalHomeState state) {
     _homeCategoryRails = state.rails;
     _items = state.rails.expand((rail) => rail.items).toList(growable: false);
+    _applyLocalLibraryState(state);
+  }
+
+  void _applyLocalLibraryState(_LocalHomeState state) {
     _continueWatching = state.continueWatching.where((item) {
       final progress = state.progress.firstWhere(
         (p) => p.mediaId == item.id,
@@ -932,8 +946,8 @@ class _CineoShellState extends State<CineoShell> {
     );
   }
 
-  Future<void> _openSettings() {
-    return Navigator.of(context).push<void>(
+  Future<void> _openSettings() async {
+    await Navigator.of(context).push<void>(
       adaptivePageRoute(
         context,
         builder: (_) => SettingsScreen(
@@ -949,6 +963,7 @@ class _CineoShellState extends State<CineoShell> {
         ),
       ),
     );
+    await _refreshLocalHomeState();
   }
 
   Future<void> _openUpdates() async {

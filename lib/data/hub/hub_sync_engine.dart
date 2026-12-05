@@ -33,6 +33,7 @@ class HubSyncEngine {
     final accepted = result['accepted'];
     final ignored = result['ignored'];
     final confirmed = <String>{};
+    final acceptedSequences = <String, int>{};
     String identity(Object? entity, Object? key) => jsonEncode([entity, key]);
     final expected =
         rows.map((row) => identity(row['entity'], row['record_key'])).toSet();
@@ -49,6 +50,10 @@ class HubSyncEngine {
           final key = identity(entry['entity'], entry['key']);
           if (!expected.contains(key) || !confirmed.add(key)) {
             throw const FormatException('服务器确认记录不匹配');
+          }
+          final sequence = entry['seq'];
+          if (identical(group, accepted) && sequence is int && sequence > 0) {
+            acceptedSequences[key] = sequence;
           }
         }
       }
@@ -71,6 +76,34 @@ class HubSyncEngine {
           continue;
         }
         final payload = row['payload_json'];
+        final entity = row['entity'] as String;
+        final key = row['record_key'] as String;
+        final sequence = acceptedSequences[identity(entity, key)];
+        if (sequence != null &&
+            const {'history', 'progress'}.contains(entity) &&
+            row['deleted'] == 0 &&
+            payload is String) {
+          // Keep the accepted write for deletion reconciliation even when
+          // this device has never pulled its own record.
+          final stateKey = 'confirmed_watch:$entity:$key';
+          final previous = await _state(txn, stateKey);
+          final previousSeq = previous == null
+              ? 0
+              : (jsonDecode(previous) as Map)['seq'] as int;
+          if (sequence > previousSeq) {
+            await _writeState(
+                txn,
+                stateKey,
+                jsonEncode({
+                  'entity': entity,
+                  'key': key,
+                  'updated_at': row['updated_at'],
+                  'deleted': false,
+                  'payload': jsonDecode(payload),
+                  'seq': sequence,
+                }));
+          }
+        }
         await txn.delete('hub_outbox',
             where:
                 'entity=? AND record_key=? AND updated_at=? AND deleted=? AND '
@@ -942,11 +975,11 @@ class HubSyncEngine {
     await pullAndApply(trigger: 'launch_pull');
   }
 
-  Future<bool> _pull(DatabaseExecutor db,
-      {String trigger = 'launch_pull'}) async {
+  Future<bool> _pull(Database db, {String trigger = 'launch_pull'}) async {
     var cursor = int.tryParse(await _state(db, 'cursor') ?? '') ?? 0;
     var generation = int.tryParse(await _state(db, 'generation') ?? '') ?? 0;
     var rebuilt = false;
+    int? snapshotSequence;
     late Map<String, Object?> page;
     final snapshotKeys = <String>{};
     try {
@@ -976,6 +1009,7 @@ class HubSyncEngine {
           if (!failure.resyncRequired || attempt >= 2) rethrow;
         }
       }
+      snapshotSequence = (pages.last['snapshot_seq'] as num?)?.toInt();
       for (final snapshotPage in pages) {
         generation =
             (snapshotPage['generation'] as num?)?.toInt() ?? generation;
@@ -987,8 +1021,10 @@ class HubSyncEngine {
         }
         cursor = (snapshotPage['next_seq'] as num?)?.toInt() ?? cursor;
       }
-      await _writeState(db, 'cursor', '$cursor');
-      await _writeState(db, 'generation', '$generation');
+      // Older Hub versions could end an empty snapshot below the delete floor.
+      if (snapshotSequence != null && snapshotSequence > cursor) {
+        cursor = snapshotSequence;
+      }
     }
     if (!rebuilt) {
       do {
@@ -1006,37 +1042,59 @@ class HubSyncEngine {
       } while (true);
     }
     if (rebuilt) {
-      final remote = await db.query('hub_sync_state',
-          columns: ['state_key', 'value'], where: "state_key LIKE 'remote_%'");
-      for (final row in remote) {
-        final key = row['state_key']! as String;
-        if (!snapshotKeys.contains(key)) {
-          if (key.startsWith('remote_favorite:') ||
-              key.startsWith('remote_history:') ||
-              key.startsWith('remote_progress:')) {
-            try {
-              final raw = jsonDecode(row['value']! as String);
-              if (raw is Map) {
-                final old = SyncEnvelope.fromJson(raw.cast<String, Object?>());
-                await _removeDerivedProgress(db, old);
-                await _applyMediaEntity(
-                    db, old.copyWith(deleted: true, payload: null));
+      await db.transaction((txn) async {
+        final remote = await txn.query('hub_sync_state',
+            columns: ['state_key', 'value'],
+            where: "state_key LIKE 'remote_%'");
+        for (final row in remote) {
+          final key = row['state_key']! as String;
+          if (!snapshotKeys.contains(key)) {
+            if (key.startsWith('remote_favorite:') ||
+                key.startsWith('remote_history:') ||
+                key.startsWith('remote_progress:')) {
+              try {
+                final raw = jsonDecode(row['value']! as String);
+                if (raw is Map) {
+                  final old =
+                      SyncEnvelope.fromJson(raw.cast<String, Object?>());
+                  await _removeDerivedProgress(txn, old);
+                  await _applyMediaEntity(
+                      txn, old.copyWith(deleted: true, payload: null));
+                }
+              } on FormatException {
+                // Invalid cached envelopes are discarded with the stale state.
+              } on TypeError {
+                // Invalid cached envelopes are discarded with the stale state.
               }
-            } on FormatException {
-              // Invalid cached envelopes are discarded with the stale state.
-            } on TypeError {
-              // Invalid cached envelopes are discarded with the stale state.
+            }
+            await txn.delete('hub_sync_state',
+                where: 'state_key=?', whereArgs: [key]);
+            if (key.startsWith('remote_site:')) {
+              final sourceKey = key.substring('remote_site:'.length);
+              await txn.delete('sources',
+                  where: 'id=?', whereArgs: ['hub-$sourceKey']);
             }
           }
-          await db
-              .delete('hub_sync_state', where: 'state_key=?', whereArgs: [key]);
-          if (key.startsWith('remote_site:')) {
-            final sourceKey = key.substring('remote_site:'.length);
-            await db.delete('sources',
-                where: 'id=?', whereArgs: ['hub-$sourceKey']);
-          }
         }
-      }
+        final confirmed = await txn.query('hub_sync_state',
+            columns: ['state_key', 'value'],
+            where: "state_key LIKE 'confirmed_watch:%'");
+        for (final row in confirmed) {
+          final confirmation = jsonDecode(row['value'] as String) as Map;
+          if ((confirmation['seq'] as int) > (snapshotSequence ?? cursor)) {
+            continue;
+          }
+          final old =
+              SyncEnvelope.fromJson(confirmation.cast<String, Object?>());
+          if (!snapshotKeys.contains('remote_${old.entity}:${old.key}')) {
+            await _removeDerivedProgress(txn, old);
+          }
+          await txn.delete('hub_sync_state',
+              where: 'state_key=?', whereArgs: [row['state_key']]);
+        }
+        await _writeState(txn, 'cursor', '$cursor');
+        await _writeState(txn, 'generation', '$generation');
+      });
     }
     await _materializeRemoteMediaRecords(db);
     return rebuilt;
@@ -1076,27 +1134,66 @@ class HubSyncEngine {
     if (rows.length != 1) return;
     final mediaId = rows.single['media_id'] as String;
     final payload = old.payload ?? const <String, Object?>{};
+    final vodId = Uri.decodeComponent(parts[1]);
+    final video = payload['video'];
+    final sourceApi = payload['source_api'];
+    final trustedIdentity = sourceApi is String &&
+        hubSourceKey(sourceApi) == parts[0] &&
+        video is Map &&
+        video['remoteId'] == vodId;
+    final position = payload['position_ms'];
+    final duration = payload['duration_ms'];
     final line = payload['line_name'];
     final index = payload['episode_index'];
-    if (payload['cineo_index_base'] == 0 &&
+    final hasKnownBase = payload['cineo_index_base'] == 0;
+    final isEpisode = hasKnownBase &&
         line is String &&
         line.isNotEmpty &&
         index is int &&
-        index >= 0) {
-      if (parts.length == 4 &&
-          (Uri.decodeComponent(parts[2]) != line ||
-              int.tryParse(parts[3]) != index)) return;
-      final episodeId = 'hub0:${syncEncode(line)}:$index';
+        index >= 0;
+    final isMovie = parts.length == 2 &&
+        payload['cineo_media_kind'] == MediaKind.movie.index &&
+        (line == null || line == '');
+    if (!isEpisode && !isMovie) return;
+    if (parts.length == 4 &&
+        (Uri.decodeComponent(parts[2]) != line ||
+            int.tryParse(parts[3]) != index)) {
+      return;
+    }
+
+    final slot = isEpisode
+        ? 'line_name=? AND episode_number=?'
+        : "episode_id IS NULL AND (line_name IS NULL OR line_name='') AND episode_number IS NULL";
+    final candidates =
+        await db.query('progress', where: 'media_id=? AND $slot', whereArgs: [
+      mediaId,
+      if (isEpisode) ...[line, index + 1]
+    ]);
+    final generatedKey = isEpisode
+        ? '$mediaId:hub0:${syncEncode(line)}:$index'
+        : '$mediaId:hubmovie:${syncEncode(old.key)}';
+    for (final row in candidates) {
+      final updatedAt = row['updated_at'] as int;
+      if (updatedAt > old.updatedAt) continue;
+      final episodeId = row['episode_id'];
+      final key = row['progress_key'];
+      final generated = key == generatedKey &&
+          (isMovie || episodeId == 'hub0:${syncEncode(line as String)}:$index');
+      // Locally saved progress can share a confirmed Hub episode without
+      // having a synthetic row ID. Match the exact previously synced write.
+      final confirmedLocal = candidates.length == 1 &&
+          hasKnownBase &&
+          trustedIdentity &&
+          key == '$mediaId:${episodeId ?? ''}' &&
+          row['updated_at'] == old.updatedAt &&
+          position is int &&
+          duration is int &&
+          row['position_ms'] == position &&
+          row['duration_ms'] == duration;
+      if (!generated && !confirmedLocal) continue;
       await db.delete('progress',
-          where:
-              'media_id=? AND episode_id=? AND line_name=? AND episode_number=? AND updated_at<=?',
-          whereArgs: [mediaId, episodeId, line, index + 1, old.updatedAt]);
-    } else if (parts.length == 2 &&
-        payload['cineo_media_kind'] == MediaKind.movie.index) {
-      final movieKey = '$mediaId:hubmovie:${syncEncode(old.key)}';
-      await db.delete('progress',
-          where: 'progress_key=? AND updated_at<=?',
-          whereArgs: [movieKey, old.updatedAt]);
+          where: 'progress_key=? AND updated_at=?',
+          whereArgs: [key, row['updated_at']]);
     }
   }
 

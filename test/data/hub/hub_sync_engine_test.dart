@@ -81,7 +81,9 @@ void main() {
     expect(seen['/api/v1/device/sync/pull'], 'manual_pull');
   });
 
-  test('progress push sends only the current progress with metadata', () async {
+  test(
+      'confirmed progress can be removed before the device pulls its own write',
+      () async {
     final source = (await repository.sources()).single;
     final media = MediaItem(
         id: 'progress-media',
@@ -114,9 +116,30 @@ void main() {
         client: MockClient((request) async {
           if (request.url.path.endsWith('/device/sync/push')) {
             sent.add((jsonDecode(request.body) as Map)['items'] as List);
-            return envelope(200, {'accepted': 1, 'ignored': 0});
+            return envelope(200, {
+              'accepted': [
+                {
+                  'entity': 'progress',
+                  'key': (sent.single.single as Map)['key'],
+                  'seq': 1,
+                }
+              ],
+              'ignored': []
+            });
           }
-          return envelope(200, {'items': [], 'next_seq': 0, 'generation': 1});
+          if (request.url.path.endsWith('/pull')) {
+            return envelope(409, null, code: 40900);
+          }
+          if (request.url.path.endsWith('/rebuild')) {
+            return envelope(200, {
+              'items': [],
+              'next_seq': 0,
+              'snapshot_seq': 2,
+              'generation': 2,
+              'has_more': false
+            });
+          }
+          return envelope(200, {'preferences': {}, 'updated_at': 0});
         }));
     final engine = HubSyncEngine(repository: repository, api: api);
     final unresolved = MediaItem(
@@ -156,6 +179,14 @@ void main() {
     expect((sent.single.single as Map)['payload']['episode_index'], 1);
     expect((sent.first.single as Map)['payload']['position_ms'], 12000);
     expect(await (await repository.hubDatabase).query('hub_outbox'), isEmpty);
+    expect(await repository.watchHistory(), hasLength(2));
+    await engine.pullAndApply();
+    final db = await repository.hubDatabase;
+    final cursor = await db
+        .query('hub_sync_state', where: 'state_key=?', whereArgs: ['cursor']);
+    expect(cursor.single['value'], '2');
+    expect((await repository.watchHistory()).map((row) => row.mediaId),
+        [unresolved.id]);
   });
 
   test(
@@ -908,10 +939,8 @@ void main() {
     expect(await db.query('hub_outbox'), hasLength(1));
   });
 
-  for (final scenario in ['deleted', 'pending', 'newer', 'unknown']) {
-    test(
-        'rebuild protects local episode data: $scenario',
-        () async {
+  for (final scenario in ['deleted', 'local', 'pending', 'newer', 'unknown']) {
+    test('rebuild protects local episode data: $scenario', () async {
       final source = (await repository.sources()).single;
       final key =
           hubMediaKey(sourceKey: hubSourceKey(source.baseUrl), vodId: '42');
@@ -963,6 +992,13 @@ void main() {
       if (scenario == 'newer') {
         await db.update('progress', {'updated_at': 2000});
       }
+      if (scenario == 'local') {
+        final mediaId = (await db.query('progress')).single['media_id'];
+        await db.update('progress', {
+          'episode_id': 'local-option',
+          'progress_key': '$mediaId:local-option',
+        });
+      }
       if (scenario == 'unknown') {
         await db.update('progress', {'episode_id': 'legacy-episode'});
       }
@@ -978,10 +1014,11 @@ void main() {
         });
       }
       await engine.pullAndApply();
-      final retained = scenario != 'deleted';
+      final retained = scenario != 'deleted' && scenario != 'local';
       expect(await repository.watchHistory(), hasLength(retained ? 1 : 0));
       expect(await db.query('progress'), hasLength(retained ? 1 : 0));
-      expect(await db.query('hub_outbox'), hasLength(scenario == 'pending' ? 1 : 0));
+      expect(await db.query('hub_outbox'),
+          hasLength(scenario == 'pending' ? 1 : 0));
     });
   }
 
