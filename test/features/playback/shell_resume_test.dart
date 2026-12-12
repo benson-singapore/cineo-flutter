@@ -261,7 +261,9 @@ void main() {
                       'has_more': false
                     }
                   : <String, Object>{'preferences': <String, Object>{}};
-              firstPull = false;
+              // Only the history pull consumes the one-shot item; the settings
+              // request (fetched first by pullAndApply) must not.
+              if (request.url.path.endsWith('/pull')) firstPull = false;
               return http.Response(jsonEncode({'code': 200, 'data': data}), 200,
                   headers: {'content-type': 'application/json; charset=utf-8'});
             }));
