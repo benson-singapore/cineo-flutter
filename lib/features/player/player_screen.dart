@@ -170,6 +170,8 @@ class PlayerScreen extends StatefulWidget {
     this.m3u8FilterSettings,
     this.episodeId,
     this.episodes = const <PlaybackOption>[],
+    this.resolveOption,
+    this.episodeNumberFor,
     this.initialPositions = const <String, Duration>{},
     this.initialPositionForEpisode,
     this.onPictureInPicture,
@@ -196,6 +198,12 @@ class PlayerScreen extends StatefulWidget {
   /// Options from the currently selected playback line, in episode order.
   /// The old single-option call remains valid when this is omitted.
   final List<PlaybackOption> episodes;
+  /// Called before an episode is loaded, to fetch a fresh address for it
+  /// (used by sources whose play addresses expire).
+  final Future<PlaybackOption> Function(PlaybackOption option)? resolveOption;
+
+  /// Episode number for sources whose option ids do not encode it.
+  final int? Function(PlaybackOption option)? episodeNumberFor;
 
   /// Progress keyed by PlaybackOption.id, supplied by the caller when it has
   /// already loaded local watch history.
@@ -770,9 +778,10 @@ class _PlayerScreenState extends State<PlayerScreen>
       episodeId: option.id,
       episodeLabel: episodeDisplayLabel(option),
       lineName: option.quality.trim().isEmpty ? null : option.quality,
-      episodeNumber: _media.kind == MediaKind.series
-          ? sourceEpisodeNumber(_media, option)
-          : _currentEpisodeIndex + 1,
+      episodeNumber: widget.episodeNumberFor?.call(option) ??
+          (_media.kind == MediaKind.series
+              ? sourceEpisodeNumber(_media, option)
+              : _currentEpisodeIndex + 1),
       episodeCount: _episodes.length,
       position: controller.value.position,
       duration: controller.value.duration,
@@ -914,7 +923,18 @@ class _PlayerScreenState extends State<PlayerScreen>
   Future<void> _selectEpisode(PlaybackOption option) async {
     if (option.id == _activeOption?.id) return;
     _showControls();
-    await _loadOption(option);
+    var target = option;
+    final resolver = widget.resolveOption;
+    if (resolver != null) {
+      try {
+        target = await resolver(option);
+      } catch (_) {
+        if (mounted) setState(() => _error = '这一集暂时无法播放');
+        return;
+      }
+    }
+    if (!mounted) return;
+    await _loadOption(target);
     _updatePictureInPictureControls();
   }
 

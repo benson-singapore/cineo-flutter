@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:sqflite/sqflite.dart';
 import '../../core/models/media.dart';
 import '../../core/models/media_source.dart';
+import '../huangguo/huangguo_client.dart';
 import '../repositories/local_media_repository.dart';
 import 'hub_sync_api.dart';
 import 'hub_sync_keys.dart';
@@ -15,11 +16,15 @@ class HubSyncEngine {
     required this.api,
     this.onCloudSettings,
     this.onCloudSettingsCleared,
+    this.huangguoBaseUrl,
   });
   final LocalMediaRepository repository;
   final HubSyncApi api;
   final Future<void> Function(Map<String, Object?> settings)? onCloudSettings;
   final Future<void> Function()? onCloudSettingsCleared;
+
+  /// Returns the 红果 address only when 红果 is configured; null means no sync.
+  final Future<String?> Function()? huangguoBaseUrl;
   final Set<String> _activeOperations = {};
   bool get _pushRunning => _activeOperations.contains('push');
   bool get _pullRunning => _activeOperations.contains('pull');
@@ -153,6 +158,10 @@ class HubSyncEngine {
       };
 
   Future<void> pushProgress(MediaItem media, WatchProgress progress) async {
+    if (media.id.startsWith('huangguo:')) {
+      await _pushHuangguoProgress(media, progress);
+      return;
+    }
     if (!_unambiguousHistory(
         media.kind.index, progress.lineName, progress.episodeNumber)) {
       return;
@@ -206,13 +215,353 @@ class HubSyncEngine {
     await _pushSingle(db, 'progress', key, 'auto_progress');
   }
 
+  /// 红果 history uses the 红果 address as its source key, so it matches on
+  /// any device that has the same 红果 address configured.
+  Future<void> _pushHuangguoProgress(
+      MediaItem media, WatchProgress progress) async {
+    final base = await huangguoBaseUrl?.call();
+    if (base == null) return;
+    final episodeNumber = progress.episodeNumber;
+    final episodeId = progress.episodeId;
+    if (episodeNumber == null || episodeNumber < 1 || episodeId == null) return;
+    final envelope = _huangguoEnvelope(base,
+        mediaId: media.id,
+        title: media.title,
+        posterUrl: media.posterUrl,
+        episodeNumber: episodeNumber,
+        episodeId: episodeId,
+        episodeLabel: progress.episodeLabel,
+        positionMs: progress.position.inMilliseconds,
+        durationMs: progress.duration.inMilliseconds,
+        updatedAt: progress.updatedAt.millisecondsSinceEpoch);
+    final db = await repository.hubDatabase;
+    await enqueue(db, envelope);
+    await _pushSingle(db, 'progress', envelope.key, 'auto_progress');
+  }
+
+  static const _huangguoPlaceholderId = 'ep-';
+
+  SyncEnvelope _huangguoEnvelope(String base,
+      {required String mediaId,
+      required String title,
+      required String posterUrl,
+      required int episodeNumber,
+      required String episodeId,
+      required String? episodeLabel,
+      required int positionMs,
+      required int durationMs,
+      required int updatedAt}) {
+    final seriesId = mediaId.substring('huangguo:'.length);
+    final sourceKey = hubSourceKey(base);
+    return SyncEnvelope(
+        entity: 'progress',
+        key: hubMediaKey(
+            sourceKey: sourceKey,
+            vodId: seriesId,
+            lineName: huangguoSourceName,
+            episodeIndex: episodeNumber - 1),
+        updatedAt: updatedAt,
+        deleted: false,
+        payload: <String, Object?>{
+          'title': title,
+          'category': '短剧',
+          'cineo_media_kind': MediaKind.series.index,
+          'source_api': base,
+          'source_key': sourceKey,
+          'video': {
+            'id': mediaId,
+            'sourceId': 'huangguo',
+            'sourceName': huangguoSourceName,
+            'remoteId': seriesId,
+            'title': title,
+            'category': '短剧',
+            'posterUrl': posterUrl,
+          },
+          'line_name': huangguoSourceName,
+          'episode_title': episodeLabel ?? '',
+          if (!episodeId.startsWith(_huangguoPlaceholderId))
+            'episode_video_id': episodeId,
+          'cineo_index_base': 0,
+          'episode_index': episodeNumber - 1,
+          'position_ms': positionMs,
+          'duration_ms': durationMs,
+        });
+  }
+
+  /// Records pulled before 红果 was configured here are cached but were not
+  /// applied. Applies them once for each configured address.
+  Future<void> _applyCachedHuangguo(DatabaseExecutor db) async {
+    const markers = {
+      'huangguo_applied_source': 'remote_progress',
+      _huangguoFavoriteMarker: 'remote_favorite',
+    };
+    final base = await huangguoBaseUrl?.call();
+    if (base == null) {
+      await db.delete('hub_sync_state',
+          where: 'state_key IN (?, ?)',
+          whereArgs: markers.keys.toList(growable: false));
+      return;
+    }
+    final sourceKey = hubSourceKey(base);
+    for (final entry in markers.entries) {
+      if (await _state(db, entry.key) == sourceKey) continue;
+      final rows = await db.query('hub_sync_state',
+          where: 'state_key LIKE ?',
+          whereArgs: ['${entry.value}:$sourceKey:%']);
+      for (final row in rows) {
+        try {
+          final raw = jsonDecode(row['value']! as String);
+          if (raw is Map) {
+            await _applyMediaEntity(
+                db, SyncEnvelope.fromJson(raw.cast<String, Object?>()));
+          }
+        } on FormatException {
+          continue;
+        } on TypeError {
+          continue;
+        }
+      }
+      await _writeState(db, entry.key, sourceKey);
+    }
+  }
+
+  /// Applies a 红果 progress record pulled from the Hub. Skipped unless 红果
+  /// is configured here, and only when the remote record is newer.
+  Future<bool> _applyHuangguoProgress(
+      DatabaseExecutor db, SyncEnvelope item, List<String> parts) async {
+    final base = await huangguoBaseUrl?.call();
+    if (base == null || parts.length != 4) return false;
+    if (parts[0] != hubSourceKey(base)) return false;
+    final payload = item.payload ?? const <String, Object?>{};
+    final index = payload['episode_index'];
+    if (item.deleted ||
+        payload['cineo_index_base'] != 0 ||
+        payload['line_name'] != huangguoSourceName ||
+        index is! int ||
+        index < 0 ||
+        parts[2] != huangguoSourceName ||
+        int.tryParse(parts[3]) != index) {
+      return true;
+    }
+    final seriesId = parts[1];
+    final mediaId = 'huangguo:$seriesId';
+    final number = index + 1;
+    // The TV does not send 红果's video id, so an episode is its number here.
+    final sentId = payload['episode_video_id'];
+    final sameEpisode = await db.query('progress',
+        columns: ['episode_id', 'updated_at'],
+        where: 'media_id=? AND episode_number=?',
+        whereArgs: [mediaId, number],
+        orderBy: 'updated_at DESC');
+    final knownId = sameEpisode
+        .map((row) => row['episode_id'])
+        .whereType<String>()
+        .where((id) => !id.startsWith(_huangguoPlaceholderId))
+        .firstOrNull;
+    final episodeId = sentId is String && sentId.isNotEmpty
+        ? sentId
+        : knownId ?? '$_huangguoPlaceholderId$number';
+    final progressKey = '$mediaId:$episodeId';
+    final existing = await db.query('progress',
+        columns: ['updated_at'],
+        where: 'progress_key=? OR (media_id=? AND episode_number=?)',
+        whereArgs: [progressKey, mediaId, number]);
+    if (existing
+        .any((row) => (row['updated_at'] as int? ?? 0) >= item.updatedAt)) {
+      return true;
+    }
+    final video = payload['video'] is Map
+        ? (payload['video'] as Map).cast<String, Object?>()
+        : const <String, Object?>{};
+    final title = (payload['title'] is String
+        ? payload['title']
+        : video['title'] is String
+            ? video['title']
+            : '') as String;
+    final poster =
+        video['posterUrl'] is String ? video['posterUrl'] as String : '';
+    await db.insert(
+        'media_snapshots',
+        {
+          'media_id': mediaId,
+          'title': title,
+          'description': '',
+          'year': 0,
+          'kind': MediaKind.series.index,
+          'poster_url': poster,
+          'backdrop_url': poster,
+          'genres_json': '[]',
+          'rating': 0,
+          'duration_ms': 0,
+          'source_id': 'huangguo',
+          'source_name': huangguoSourceName,
+          'remote_id': seriesId,
+          'category': '短剧',
+          'category_id': null,
+          'updated_at': item.updatedAt,
+        },
+        conflictAlgorithm: ConflictAlgorithm.ignore);
+    final positionMs = payload['position_ms'];
+    final durationMs = payload['duration_ms'];
+    await db.delete('progress',
+        where: 'media_id=? AND episode_number=?', whereArgs: [mediaId, number]);
+    await db.insert(
+        'progress',
+        {
+          'progress_key': progressKey,
+          'media_id': mediaId,
+          'episode_id': episodeId,
+          'episode_label': payload['episode_title'] is String
+              ? payload['episode_title']
+              : '第 $number 集',
+          'line_name': huangguoSourceName,
+          'episode_number': number,
+          'episode_count': null,
+          'position_ms': positionMs is num ? positionMs.toInt() : 0,
+          'duration_ms': durationMs is num ? durationMs.toInt() : 0,
+          'updated_at': item.updatedAt,
+          'is_hidden': 0,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace);
+    return true;
+  }
+
+  static const _huangguoFavoriteMarker = 'huangguo_applied_favorites';
+
+  /// Applies a 红果 favorite pulled from the Hub. 红果 titles are not stored in
+  /// `sources`, so the generic source lookup would silently drop them.
+  ///
+  /// Identity comes from the source key (the 红果 address) plus the series id.
+  /// A favorite pulled before 红果 was configured here is left in the cache and
+  /// applied by [_applyCachedHuangguo] once an address exists.
+  Future<bool> _applyHuangguoFavorite(
+      DatabaseExecutor db, SyncEnvelope item, List<String> parts) async {
+    if (parts.length != 2) return false;
+    final payload = item.payload ?? const <String, Object?>{};
+    final video = payload['video'] is Map
+        ? (payload['video'] as Map).cast<String, Object?>()
+        : const <String, Object?>{};
+    final declared = video['sourceId'] == 'huangguo';
+    final base = await huangguoBaseUrl?.call();
+    final matchesBase = base != null && parts[0] == hubSourceKey(base);
+    if (!declared && !matchesBase) return false;
+    final seriesId = parts[1];
+    final mediaId = 'huangguo:$seriesId';
+    if (item.deleted) {
+      await db.delete('favorites',
+          where: 'media_id=? AND created_at<=?',
+          whereArgs: [mediaId, item.updatedAt]);
+      return true;
+    }
+    // Without an address the item cannot be opened, so keep it cached only.
+    if (base == null) return true;
+    final title = (payload['title'] is String
+        ? payload['title']
+        : video['title'] is String
+            ? video['title']
+            : '') as String;
+    final poster =
+        video['posterUrl'] is String ? video['posterUrl'] as String : '';
+    await db.insert(
+        'media_snapshots',
+        {
+          'media_id': mediaId,
+          'title': title.trim().isEmpty ? '红果短剧' : title,
+          'description': '',
+          'year': 0,
+          'kind': MediaKind.series.index,
+          'poster_url': poster,
+          'backdrop_url': poster,
+          'genres_json': '[]',
+          'rating': 0,
+          'duration_ms': 0,
+          'source_id': 'huangguo',
+          'source_name': huangguoSourceName,
+          'remote_id': seriesId,
+          'category': '短剧',
+          'category_id': null,
+          'updated_at': item.updatedAt,
+        },
+        conflictAlgorithm: ConflictAlgorithm.ignore);
+    await db.rawUpdate(
+        "UPDATE media_snapshots SET "
+        "title=CASE WHEN title='' OR title='Hub 媒体' THEN ? ELSE title END,"
+        "poster_url=CASE WHEN poster_url='' THEN ? ELSE poster_url END,"
+        "backdrop_url=CASE WHEN backdrop_url='' THEN ? ELSE backdrop_url END "
+        "WHERE media_id=?",
+        [
+          title.trim().isEmpty ? '红果短剧' : title,
+          poster,
+          poster,
+          mediaId,
+        ]);
+    await db.insert(
+        'favorites',
+        {
+          'media_id': mediaId,
+          'created_at': (payload['added_at'] as num?)?.toInt() ?? item.updatedAt,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace);
+    await LocalMediaRepository.removeDuplicateFavorites(db);
+    return true;
+  }
+
   Future<void> queueFavorite(MediaItem media, bool isFavorite) async {
     final db = await repository.hubDatabase;
     final rows = await db.rawQuery('''
-      SELECT m.title,m.category,m.poster_url,m.remote_id,s.base_url
+      SELECT m.title,m.category,m.poster_url,m.remote_id,m.source_id,s.base_url
       FROM media_snapshots m LEFT JOIN sources s ON s.id=m.source_id
       WHERE m.media_id=? LIMIT 1
     ''', [media.id]);
+    final isHuangguo = media.id.startsWith('huangguo:') ||
+        (rows.isNotEmpty && rows.single['source_id'] == 'huangguo');
+    if (isHuangguo) {
+      final base = await huangguoBaseUrl?.call();
+      final seriesId = media.id.startsWith('huangguo:')
+          ? media.id.substring('huangguo:'.length)
+          : rows.isEmpty
+              ? null
+              : rows.single['remote_id'] as String?;
+      if (base == null || seriesId == null || seriesId.isEmpty) return;
+      final sourceKey = hubSourceKey(base);
+      final updatedAt = DateTime.now().millisecondsSinceEpoch;
+      final title = rows.isEmpty ? media.title : rows.single['title'] ?? media.title;
+      final poster = rows.isEmpty
+          ? media.posterUrl
+          : rows.single['poster_url'] ?? media.posterUrl;
+      final category = rows.isEmpty
+          ? '短剧'
+          : (rows.single['category'] as String? ?? '短剧');
+      final key = hubMediaKey(sourceKey: sourceKey, vodId: seriesId);
+      await enqueue(
+          db,
+          SyncEnvelope(
+              entity: 'favorite',
+              key: key,
+              updatedAt: updatedAt,
+              deleted: !isFavorite,
+              payload: isFavorite
+                  ? {
+                      'title': title,
+                      'category': category.isEmpty ? '短剧' : category,
+                      'cineo_media_kind': MediaKind.series.index,
+                      'source_api': base,
+                      'source_key': sourceKey,
+                      'video': {
+                        'id': media.id,
+                        'sourceId': 'huangguo',
+                        'sourceName': huangguoSourceName,
+                        'remoteId': seriesId,
+                        'title': title,
+                        'category': category.isEmpty ? '短剧' : category,
+                        'posterUrl': poster,
+                      },
+                      'added_at': updatedAt,
+                    }
+                  : null));
+      await _pushSingle(db, 'favorite', key, 'auto_favorite');
+      return;
+    }
     if (rows.isEmpty ||
         rows.single['remote_id'] == null ||
         rows.single['base_url'] == null) return;
@@ -479,6 +828,23 @@ class HubSyncEngine {
     }
   }
 
+  Future<void> _pullCloudSettings(Database db) async {
+    final settings = await api.settings();
+    final prefs =
+        (settings['preferences'] as Map?)?.cast<String, Object?>() ?? const {};
+    final tmdbKey = settings['tmdb_key'] as String?;
+    await api.credentials.saveCloudSettings(tmdbKey: tmdbKey);
+    await _writeState(
+        db, 'cloud_tmdb_key_configured', '${tmdbKey?.isNotEmpty == true}');
+    await _writeState(db, 'cloud_tmdb_language',
+        prefs['tmdb_language'] as String? ?? 'zh-CN');
+    await _writeState(
+        db, 'cloud_include_adult', '${prefs['include_adult'] == true}');
+    await _writeState(
+        db, 'cloud_settings_updated_at', '${settings['updated_at'] ?? 0}');
+    await onCloudSettings?.call(settings);
+  }
+
   Future<void> pullAndApply({String trigger = 'manual_pull'}) async {
     if (_pullRunning || _pushAllRunning) {
       throw StateError('已有同步任务进行中');
@@ -488,6 +854,15 @@ class HubSyncEngine {
     if (await _state(db, 'revoked') == 'true') return;
     _activeOperations.add('pull');
     try {
+      // Settings (including the 红果 config) are fetched before the history pull,
+      // so a failing history page cannot keep the config from arriving.
+      HubApiException? settingsFailure;
+      try {
+        await _pullCloudSettings(db);
+      } on HubApiException catch (error) {
+        if (error.revoked) rethrow;
+        settingsFailure = error;
+      }
       final rebuilt = await _pull(db, trigger: trigger);
       if (rebuilt) {
         final count =
@@ -495,21 +870,8 @@ class HubSyncEngine {
         await _writeState(db, 'resync_pending',
             '${(count.single['count'] as int? ?? 0) > 0}');
       }
-      final settings = await api.settings();
-      final prefs =
-          (settings['preferences'] as Map?)?.cast<String, Object?>() ??
-              const {};
-      final tmdbKey = settings['tmdb_key'] as String?;
-      await api.credentials.saveCloudSettings(tmdbKey: tmdbKey);
-      await _writeState(
-          db, 'cloud_tmdb_key_configured', '${tmdbKey?.isNotEmpty == true}');
-      await _writeState(db, 'cloud_tmdb_language',
-          prefs['tmdb_language'] as String? ?? 'zh-CN');
-      await _writeState(
-          db, 'cloud_include_adult', '${prefs['include_adult'] == true}');
-      await _writeState(
-          db, 'cloud_settings_updated_at', '${settings['updated_at'] ?? 0}');
-      await onCloudSettings?.call(settings);
+      await _applyCachedHuangguo(db);
+      if (settingsFailure != null) throw settingsFailure;
       await _writeState(db, 'last_error', '');
     } on HubApiException catch (error) {
       if (error.revoked) await _writeState(db, 'revoked', 'true');
@@ -937,6 +1299,9 @@ class HubSyncEngine {
         continue;
       }
     }
+    final huangguoBase = await huangguoBaseUrl?.call();
+    final huangguoKey =
+        huangguoBase == null ? null : hubSourceKey(huangguoBase);
     final safety = <String, bool>{};
     final safe = <Map<String, Object?>>[];
     for (final row in rows) {
@@ -946,6 +1311,10 @@ class HubSyncEngine {
       }
       final parts = (row['record_key'] as String).split(':');
       if (parts.length != 2 && parts.length != 4) continue;
+      if (parts.length == 4 && parts[0] == huangguoKey) {
+        safe.add(row);
+        continue;
+      }
       final key = parts.take(2).join(':');
       final identity = identities[key];
       if (identity == null) continue;
@@ -1229,6 +1598,14 @@ class HubSyncEngine {
     final vodId = parts[1];
     final lineName = parts.length == 4 ? parts[2] : null;
     final episodeIndex = parts.length == 4 ? int.tryParse(parts[3]) : null;
+    if (item.entity == 'progress' &&
+        await _applyHuangguoProgress(db, item, parts)) {
+      return;
+    }
+    if (item.entity == 'favorite' &&
+        await _applyHuangguoFavorite(db, item, parts)) {
+      return;
+    }
     final sourceRows = await db.query('sources',
         columns: ['id', 'name', 'base_url'],
         where: 'external_id=?',
@@ -1378,7 +1755,13 @@ class HubSyncEngine {
     }
     if (item.entity == 'favorite') {
       if (item.deleted) {
-        await db.delete('favorites', where: 'media_id=?', whereArgs: [mediaId]);
+        // A tombstone applies to the whole Hub favorite, including stale local
+        // copies, but must not erase a favorite the user added afterwards.
+        await LocalMediaRepository.removeFavoriteIdentity(
+          db,
+          mediaId,
+          notNewerThan: item.updatedAt,
+        );
       } else {
         await db.insert(
             'favorites',
@@ -1388,6 +1771,7 @@ class HubSyncEngine {
                   (payload['added_at'] as num?)?.toInt() ?? item.updatedAt,
             },
             conflictAlgorithm: ConflictAlgorithm.replace);
+        await LocalMediaRepository.removeDuplicateFavorites(db);
       }
       return;
     }
@@ -1822,6 +2206,35 @@ class HubSyncEngine {
         }
       } on FormatException {
         continue;
+      }
+    }
+    final huangguoBase = await huangguoBaseUrl?.call();
+    final huangguoQueued = <String>{};
+    for (final row in progress) {
+      final mediaId = row['media_id'] as String;
+      final number = row['episode_number'] as int?;
+      final episodeId = row['episode_id'] as String?;
+      if (huangguoBase == null ||
+          !mediaId.startsWith('huangguo:') ||
+          number == null ||
+          number < 1 ||
+          episodeId == null) continue;
+      final envelope = _huangguoEnvelope(huangguoBase,
+          mediaId: mediaId,
+          title: row['title'] as String? ?? '',
+          posterUrl: row['poster_url'] as String? ?? '',
+          episodeNumber: number,
+          episodeId: episodeId,
+          episodeLabel: row['episode_label'] as String?,
+          positionMs: row['position_ms'] as int? ?? 0,
+          durationMs: row['duration_ms'] as int? ?? 0,
+          updatedAt: row['updated_at'] as int);
+      // Rows are newest first; one record per episode.
+      if (!huangguoQueued.add(envelope.key)) continue;
+      final marker = 'local_v2_progress:${envelope.key}';
+      if (int.tryParse(await _state(db, marker) ?? '') != envelope.updatedAt) {
+        await enqueue(db, envelope);
+        await _writeState(db, marker, '${envelope.updatedAt}');
       }
     }
     final activeFavoriteKeys = <String>{};

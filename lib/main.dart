@@ -17,6 +17,9 @@ import 'data/download/download_service.dart';
 import 'data/download/sqlite_download_task_store.dart';
 import 'data/remote/tmdb_client.dart';
 import 'data/hub/hub_sync_api.dart';
+import 'data/huangguo/huangguo_client.dart';
+import 'data/huangguo/huangguo_settings_store.dart';
+import 'features/shortdrama/short_drama_screen.dart';
 import 'data/hub/hub_sync_engine.dart';
 import 'data/hub/hub_sync_policy.dart';
 import 'data/hub/hub_sync_trigger_coordinator.dart';
@@ -60,6 +63,8 @@ class _CineoAppState extends State<CineoApp> with WidgetsBindingObserver {
   final _adultSourceSettings = AdultSourceSettings();
   final _m3u8FilterSettings = M3u8FilterSettings();
   final _tmdbSettings = TMDBSettings();
+  final _huangguoSettings =
+      HuangguoSettingsStore(storage: SecureHuangguoKeyValue());
   final _tmdbCache = TmdbDiskCache();
   final _updateService = AppUpdateService();
   late final _downloadService = DownloadService(
@@ -81,7 +86,16 @@ class _CineoAppState extends State<CineoApp> with WidgetsBindingObserver {
   late final _hubSyncEngine = HubSyncEngine(
     repository: _repository,
     api: HubSyncApi(credentials: _hubCredentials),
-    onCloudSettings: (settings) {
+    huangguoBaseUrl: () async => (await _huangguoSettings.resolved())?.baseUrl,
+    onCloudSettings: (settings) async {
+      // Missing 'huangguo' key = keep the current config; null = clear it.
+      if (settings.containsKey('huangguo')) {
+        try {
+          await _huangguoSettings.applyCloud(settings['huangguo']);
+        } on HuangguoException {
+          // A bad Hub value is not stored; the rest of the sync still applies.
+        }
+      }
       final prefs =
           (settings['preferences'] as Map?)?.cast<String, Object?>() ??
               const {};
@@ -91,7 +105,10 @@ class _CineoAppState extends State<CineoApp> with WidgetsBindingObserver {
         includeAdult: prefs['include_adult'] == true,
       );
     },
-    onCloudSettingsCleared: _tmdbSettings.clearCloudSettings,
+    onCloudSettingsCleared: () async {
+      await _tmdbSettings.clearCloudSettings();
+      await _huangguoSettings.applyCloud(null);
+    },
   );
   late final _hubSyncTriggers = HubSyncTriggerCoordinator(
     pushFavorite: _hubSyncEngine.queueFavorite,
@@ -106,6 +123,7 @@ class _CineoAppState extends State<CineoApp> with WidgetsBindingObserver {
     unawaited(_adultSourceSettings.initialize());
     unawaited(_m3u8FilterSettings.initialize());
     unawaited(_tmdbSettings.initialize());
+    unawaited(_huangguoSettings.refreshConfigured());
     unawaited(_tmdbCacheController.initialize());
     unawaited(_updateService.initialize());
     unawaited(_downloadService.initialize());
@@ -158,6 +176,7 @@ class _CineoAppState extends State<CineoApp> with WidgetsBindingObserver {
             downloadService: _downloadService,
             hubSyncEngine: _hubSyncEngine,
             hubSyncTriggers: _hubSyncTriggers,
+            huangguoSettings: _huangguoSettings,
           ),
         ),
       ),
@@ -179,6 +198,7 @@ class CineoShell extends StatefulWidget {
     required this.downloadService,
     required this.hubSyncEngine,
     required this.hubSyncTriggers,
+    required this.huangguoSettings,
   });
 
   final LocalMediaRepository repository;
@@ -192,6 +212,7 @@ class CineoShell extends StatefulWidget {
   final DownloadService downloadService;
   final HubSyncEngine hubSyncEngine;
   final HubSyncTriggerCoordinator hubSyncTriggers;
+  final HuangguoSettingsStore huangguoSettings;
 
   @override
   State<CineoShell> createState() => _CineoShellState();
@@ -213,6 +234,7 @@ class _CineoShellState extends State<CineoShell> {
   int _selectedIndex = 0;
   int _refreshRevision = 0;
   int _sourceRevision = 0;
+  bool _shortDramaVisible = false;
   MediaCoverMode _coverMode = MediaCoverMode.portrait;
   bool _pictureInPictureAvailable = false;
   bool _showHomeScrollToTop = false;
@@ -228,6 +250,9 @@ class _CineoShellState extends State<CineoShell> {
   @override
   void initState() {
     super.initState();
+    _shortDramaVisible = widget.huangguoSettings.configured.value;
+    widget.huangguoSettings.configured
+        .addListener(_onHuangguoConfiguredChanged);
     _refresh();
     unawaited(widget.hubSyncEngine
         .pullAndApply(trigger: 'launch_pull')
@@ -240,6 +265,8 @@ class _CineoShellState extends State<CineoShell> {
 
   @override
   void dispose() {
+    widget.huangguoSettings.configured
+        .removeListener(_onHuangguoConfiguredChanged);
     _homeScrollController.dispose();
     _libraryScrollController.dispose();
     _sourceChangedController.close();
@@ -476,6 +503,7 @@ class _CineoShellState extends State<CineoShell> {
     bool skipPreferredSource = false,
     double? imageAspectRatio,
   }) async {
+    if (media.id.startsWith('huangguo:')) return _openShortDramaTitle(media);
     final anchor = preferenceAnchor ?? media;
 
     // Resolve only the title-match preview before navigation. Detailed TMDB
@@ -554,6 +582,9 @@ class _CineoShellState extends State<CineoShell> {
   }
 
   Future<void> _resumeMedia(MediaItem media) async {
+    if (media.id.startsWith('huangguo:')) {
+      return _openShortDramaTitle(media, autoResume: true);
+    }
     final resolvedMedia = await _resolveMediaDetails(media);
     final history = await widget.repository.watchHistory(
       includeAdult: _includeAdultHistory,
@@ -904,6 +935,8 @@ class _CineoShellState extends State<CineoShell> {
           mode: mode,
           includeAdultHistory: _includeAdultHistory,
           onMediaTap: _openMedia,
+          onFavoriteRemoved: (media) =>
+              widget.hubSyncTriggers.favoriteChanged(media, false),
           onSourceChanged: _sourceChangedController.stream,
         ),
       ),
@@ -946,6 +979,68 @@ class _CineoShellState extends State<CineoShell> {
     );
   }
 
+  void _onHuangguoConfiguredChanged() {
+    if (mounted) {
+      setState(
+          () => _shortDramaVisible = widget.huangguoSettings.configured.value);
+    }
+  }
+
+  Future<void> _openShortDrama() async {
+    await Navigator.of(context).push<void>(
+      adaptivePageRoute(
+        context,
+        builder: (_) => ShortDramaScreen(
+          store: widget.huangguoSettings,
+          repository: widget.repository,
+          onProgressChanged: _queuePlaybackProgress,
+          onProgressFlush: _flushPlaybackProgress,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _flushPlaybackProgress(
+          MediaItem media, WatchProgress progress) =>
+      widget.hubSyncTriggers.flushProgress(media, progress);
+
+  /// 红果 titles have no video source entry, so history opens their own page.
+  Future<void> _openShortDramaTitle(MediaItem media,
+      {bool autoResume = false}) async {
+    final config = await widget.huangguoSettings.resolved();
+    if (!mounted) return;
+    if (config == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('还没有配置红果短剧')),
+      );
+      return;
+    }
+    final client = HuangguoClient(config);
+    try {
+      await Navigator.of(context).push<void>(
+        adaptivePageRoute(
+          context,
+          builder: (_) => ShortDramaDetailScreen(
+            client: client,
+            video: HuangguoVideo(
+              id: media.id.substring('huangguo:'.length),
+              title: media.title,
+              cover: media.posterUrl,
+              episodeCount: 0,
+            ),
+            repository: widget.repository,
+            onProgressChanged: _queuePlaybackProgress,
+            onProgressFlush: _flushPlaybackProgress,
+            autoResume: autoResume,
+          ),
+        ),
+      );
+    } finally {
+      client.close();
+    }
+    if (mounted) unawaited(_refresh());
+  }
+
   Future<void> _openSettings() async {
     await Navigator.of(context).push<void>(
       adaptivePageRoute(
@@ -960,6 +1055,7 @@ class _CineoShellState extends State<CineoShell> {
           onOpenDownloadManager: _openDownloadManager,
           hubSyncEngine: widget.hubSyncEngine,
           repository: widget.repository,
+          huangguoSettings: widget.huangguoSettings,
         ),
       ),
     );
@@ -1041,6 +1137,10 @@ class _CineoShellState extends State<CineoShell> {
         onOpenMedia: _openMedia,
         onContinueWatching: _resumeMedia,
         onOpenSearch: () => unawaited(_openSearch()),
+        onOpenHistory: () =>
+            unawaited(_openLibrary(LibraryContentMode.history)),
+        onOpenFavorites: () =>
+            unawaited(_openLibrary(LibraryContentMode.favorites)),
         onSeeAll: (title, items, categoryIds) =>
             unawaited(_openCategoryBrowse(title, items, categoryIds)),
         scrollController: _homeScrollController,
@@ -1069,6 +1169,8 @@ class _CineoShellState extends State<CineoShell> {
           page: page,
         ),
         libraryMode: true,
+        showShortDrama: _shortDramaVisible,
+        onOpenShortDrama: () => unawaited(_openShortDrama()),
         onOpenMediaWithImageAspectRatio: _openLibraryMedia,
         onOpenSearch: () => unawaited(_openSearch()),
         scrollController: _libraryScrollController,

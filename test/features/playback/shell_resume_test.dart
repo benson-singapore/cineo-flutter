@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:cineo_flutter/data/huangguo/huangguo_settings_store.dart';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
@@ -307,7 +308,9 @@ void main() {
                 updateService: AppUpdateService(),
                 downloadService: downloads,
                 hubSyncEngine: engine,
-                hubSyncTriggers: triggers)));
+                hubSyncTriggers: triggers,
+                huangguoSettings: HuangguoSettingsStore(
+                    storage: _EmptyHuangguoKeyValue()))));
         for (var i = 0; i < 30; i++) {
           await Future<void>.delayed(const Duration(milliseconds: 30));
           await tester.pump(const Duration(milliseconds: 50));
@@ -360,4 +363,15 @@ void main() {
       });
     });
   }
+}
+
+class _EmptyHuangguoKeyValue implements HuangguoKeyValue {
+  @override
+  Future<String?> read(String key) async => null;
+
+  @override
+  Future<void> write(String key, String value) async {}
+
+  @override
+  Future<void> delete(String key) async {}
 }

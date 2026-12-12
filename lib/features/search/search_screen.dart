@@ -23,6 +23,8 @@ class SearchScreen extends StatefulWidget {
     this.initialCategory,
     this.coverMode = MediaCoverMode.portrait,
     this.libraryMode = false,
+    this.showShortDrama = false,
+    this.onOpenShortDrama,
     this.onOpenSearch,
     this.onOpenMediaWithImageAspectRatio,
     this.scrollController,
@@ -42,6 +44,9 @@ class SearchScreen extends StatefulWidget {
   final UnifiedCategory? initialCategory;
   final MediaCoverMode coverMode;
   final bool libraryMode;
+  /// 片库里的“短剧”分类，仅在已配置红果短剧时显示。
+  final bool showShortDrama;
+  final VoidCallback? onOpenShortDrama;
   final VoidCallback? onOpenSearch;
   final Future<void> Function(MediaItem media, double imageAspectRatio)?
       onOpenMediaWithImageAspectRatio;
@@ -647,6 +652,8 @@ class _SearchScreenState extends State<SearchScreen>
                       categories: _visibleCategories,
                       selectedType: _selectedType,
                       onSelected: _selectType,
+                      showShortDrama: widget.libraryMode && widget.showShortDrama,
+                      onOpenShortDrama: widget.onOpenShortDrama,
                     ),
                   ),
                   if (_errorMessage != null)
@@ -1086,22 +1093,35 @@ class _CategorySelector extends StatelessWidget {
     required this.categories,
     required this.selectedType,
     required this.onSelected,
+    this.showShortDrama = false,
+    this.onOpenShortDrama,
   });
 
   final List<UnifiedCategory> categories;
   final UnifiedMediaType selectedType;
   final ValueChanged<UnifiedMediaType> onSelected;
+  final bool showShortDrama;
+  final VoidCallback? onOpenShortDrama;
 
   @override
   Widget build(BuildContext context) {
+    final extra = showShortDrama ? 1 : 0;
     return SizedBox(
       height: 48,
       child: ListView.separated(
         padding: const EdgeInsets.fromLTRB(20, 0, 20, 4),
         scrollDirection: Axis.horizontal,
-        itemCount: categories.length,
+        itemCount: categories.length + extra,
         separatorBuilder: (_, __) => const SizedBox(width: 8),
         itemBuilder: (_, index) {
+          if (index >= categories.length) {
+            // 短剧 opens its own page (红果 data) instead of filtering the list.
+            return ActionChip(
+              label: const Text('短剧'),
+              avatar: const Icon(Icons.movie_filter_outlined, size: 18),
+              onPressed: onOpenShortDrama,
+            );
+          }
           final category = categories[index];
           return ChoiceChip(
             label: Text(category.type.label),

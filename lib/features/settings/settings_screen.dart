@@ -16,6 +16,8 @@ import 'tmdb_settings.dart';
 import 'tmdb_disk_cache_controller.dart';
 import 'tmdb_settings_screen.dart';
 import '../download/download_screen.dart';
+import '../../data/huangguo/huangguo_settings_store.dart';
+import '../shortdrama/huangguo_settings_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({
@@ -29,6 +31,7 @@ class SettingsScreen extends StatefulWidget {
     this.appLockController,
     this.hubSyncEngine,
     this.repository,
+    this.huangguoSettings,
   });
 
   final AdultSourceSettings adultSourceSettings;
@@ -40,6 +43,7 @@ class SettingsScreen extends StatefulWidget {
   final AppLockController? appLockController;
   final HubSyncEngine? hubSyncEngine;
   final LocalMediaRepository? repository;
+  final HuangguoSettingsStore? huangguoSettings;
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -161,6 +165,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
                           builder: (_) => TMDBSettingsScreen(
                             settings: widget.tmdbSettings,
                             cacheController: widget.tmdbCacheController,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 28),
+                ],
+                if (widget.huangguoSettings != null &&
+                    _matches('红果 短剧 huangguo 配置 接口 密钥')) ...[
+                  const _SettingsSectionLabel(title: '短剧'),
+                  _SettingsPanel(
+                    child: ListTile(
+                      contentPadding: const EdgeInsets.fromLTRB(16, 9, 12, 9),
+                      leading: const _SettingsIcon(
+                        icon: Icons.movie_filter_outlined,
+                        color: Color(0xFFE0633C),
+                      ),
+                      title: const Text('红果短剧'),
+                      subtitle: ValueListenableBuilder<bool>(
+                        valueListenable: widget.huangguoSettings!.configured,
+                        builder: (_, configured, __) => Text(
+                          configured ? '已配置，片库显示“短剧”分类' : '未配置',
+                        ),
+                      ),
+                      trailing: const Icon(Icons.chevron_right_rounded,
+                          color: CineoColors.textSecondary),
+                      onTap: () => Navigator.of(context).push(
+                        adaptivePageRoute(
+                          context,
+                          builder: (_) => HuangguoSettingsScreen(
+                            store: widget.huangguoSettings!,
                           ),
                         ),
                       ),
