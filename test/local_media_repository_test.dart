@@ -153,6 +153,100 @@ void main() {
     expect(favorites.single.genres, media.genres);
   });
 
+  test('deduplicates favorites with the same source address and remote id',
+      () async {
+    await repository.saveSource(const MediaSource(
+      id: 'source-a',
+      name: '测试资源站',
+      type: MediaSourceType.macCmsApi,
+      baseUrl: 'https://example.test/api.php/provide/vod',
+    ));
+    await repository.saveSource(const MediaSource(
+      id: 'source-b',
+      name: '重复的资源站',
+      type: MediaSourceType.macCmsApi,
+      baseUrl: 'https://example.test/api.php/provide/vod/',
+    ));
+    await repository.setFavorite(media, true);
+    const secondCopy = MediaItem(
+      id: 'source-b:42',
+      sourceId: 'source-b',
+      sourceName: '重复的资源站',
+      remoteId: '42',
+      title: '本地保存的剧集',
+      description: '',
+      year: 2026,
+      kind: MediaKind.series,
+      posterUrl: '',
+      backdropUrl: '',
+      genres: [],
+      rating: 0,
+      duration: Duration.zero,
+    );
+    await repository.setFavorite(secondCopy, true);
+
+    final favorites = await repository.favorites();
+    expect(favorites, hasLength(1));
+    // The row with a real poster wins over the bare duplicate.
+    expect(favorites.single.id, media.id);
+    expect(await repository.isFavorite(secondCopy.id), isTrue);
+
+    await repository.setFavorite(media, false);
+    expect(await repository.favorites(), isEmpty);
+  });
+
+  test('keeps the same remote id when the source address differs', () async {
+    await repository.saveSource(const MediaSource(
+      id: 'source-a',
+      name: '测试资源站',
+      type: MediaSourceType.macCmsApi,
+      baseUrl: 'https://example.test/api.php/provide/vod',
+    ));
+    await repository.saveSource(const MediaSource(
+      id: 'source-c',
+      name: '另一个资源站',
+      type: MediaSourceType.macCmsApi,
+      baseUrl: 'https://other.test/api.php/provide/vod',
+    ));
+    await repository.setFavorite(media, true);
+    await repository.setFavorite(
+      const MediaItem(
+        id: 'source-c:42',
+        sourceId: 'source-c',
+        sourceName: '另一个资源站',
+        remoteId: '42',
+        title: '本地保存的剧集',
+        description: '',
+        year: 2026,
+        kind: MediaKind.series,
+        posterUrl: '',
+        backdropUrl: '',
+        genres: [],
+        rating: 0,
+        duration: Duration.zero,
+      ),
+      true,
+    );
+
+    expect(await repository.favorites(), hasLength(2));
+  });
+
+  test('leaves favorites without a confirmed source identity untouched',
+      () async {
+    final database = await repository.hubDatabase;
+    await database.insert('favorites', {
+      'media_id': 'missing:1',
+      'created_at': DateTime.utc(2026).millisecondsSinceEpoch,
+    });
+
+    expect(await LocalMediaRepository.removeDuplicateFavorites(database), 0);
+    expect(
+      await database
+          .query('favorites', where: 'media_id = ?', whereArgs: ['missing:1']),
+      hasLength(1),
+    );
+  });
+
   test('restores homepage category rails after the repository is recreated',
       () async {
     const cachedMedia = MediaItem(

@@ -33,6 +33,8 @@ class HomeScreen extends StatefulWidget {
     this.coverMode = MediaCoverMode.portrait,
     this.onContinueWatching,
     this.onOpenSearch,
+    this.onOpenHistory,
+    this.onOpenFavorites,
     this.scrollController,
     this.onScrollToTopVisibilityChanged,
   });
@@ -53,6 +55,8 @@ class HomeScreen extends StatefulWidget {
   final HomeRailSeeAllCallback? onSeeAll;
   final Future<void> Function(MediaItem)? onContinueWatching;
   final VoidCallback? onOpenSearch;
+  final VoidCallback? onOpenHistory;
+  final VoidCallback? onOpenFavorites;
   final ScrollController? scrollController;
   final ValueChanged<bool>? onScrollToTopVisibilityChanged;
 
@@ -132,6 +136,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     progressByMediaId: widget.progressByMediaId,
                     coverMode: widget.coverMode,
                     onOpenMedia: widget.onOpenMedia,
+                    onSeeAll: widget.onOpenHistory,
                   ),
                 if (widget.favorites.isNotEmpty)
                   MediaRail(
@@ -139,6 +144,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     items: widget.favorites,
                     coverMode: widget.coverMode,
                     onOpenMedia: widget.onOpenMedia,
+                    onSeeAll: widget.onOpenFavorites,
                   ),
                 ..._fixedCategoryRails(),
                 const SliverToBoxAdapter(child: SizedBox(height: 132)),

@@ -35,6 +35,8 @@ Widget _subject({
   List<MediaItem> favorites = const [],
   Future<void> Function(MediaItem)? onContinueWatching,
   VoidCallback? onOpenSearch,
+  VoidCallback? onOpenHistory,
+  VoidCallback? onOpenFavorites,
   ScrollController? scrollController,
   ValueChanged<bool>? onScrollToTopVisibilityChanged,
 }) {
@@ -50,6 +52,8 @@ Widget _subject({
       onSeeAll: onSeeAll,
       onRefresh: onRefresh,
       onOpenSearch: onOpenSearch,
+      onOpenHistory: onOpenHistory,
+      onOpenFavorites: onOpenFavorites,
       scrollController: scrollController,
       onScrollToTopVisibilityChanged: onScrollToTopVisibilityChanged,
     ),
@@ -151,6 +155,67 @@ void main() {
     expect(find.text('我的收藏'), findsOneWidget);
     expect(find.text('收藏一'), findsOneWidget);
     expect(find.text('收藏二'), findsOneWidget);
+  });
+
+  testWidgets('continue watching and favorites arrows open their lists',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(800, 1400));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final resume = _media('resume', '继续观看资源');
+    final favorite = _media('favorite', '收藏资源');
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildCineoTheme(),
+        home: Builder(
+          builder: (context) => HomeScreen(
+            items: [_media('featured', '首页资源')],
+            continueWatching: [resume],
+            favorites: [favorite],
+            onOpenMedia: (_) async {},
+            onOpenHistory: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => Scaffold(
+                  appBar: AppBar(title: const Text('播放历史')),
+                  body: const Text('历史列表'),
+                ),
+              ),
+            ),
+            onOpenFavorites: () => Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) => Scaffold(
+                  appBar: AppBar(title: const Text('我的收藏')),
+                  body: const Text('收藏列表'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final historyArrow = find.byTooltip('查看全部继续观看');
+    await tester.ensureVisible(historyArrow);
+    await tester.tap(historyArrow);
+    await tester.pumpAndSettle();
+    expect(find.text('播放历史'), findsOneWidget);
+    expect(find.text('历史列表'), findsOneWidget);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('继续观看'), findsWidgets);
+
+    final favoritesArrow = find.byTooltip('查看全部我的收藏');
+    await tester.ensureVisible(favoritesArrow);
+    await tester.tap(favoritesArrow);
+    await tester.pumpAndSettle();
+    expect(find.text('我的收藏'), findsWidgets);
+    expect(find.text('收藏列表'), findsOneWidget);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('继续观看'), findsWidgets);
   });
 
   testWidgets('fixed short drama rail sends its source category id',

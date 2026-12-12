@@ -10,6 +10,7 @@ import 'package:http/testing.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:cineo_flutter/core/models/media.dart';
+import 'package:cineo_flutter/core/models/media_source.dart';
 import 'package:cineo_flutter/data/hub/hub_sync_api.dart';
 import 'package:cineo_flutter/data/hub/hub_sync_engine.dart';
 import 'package:cineo_flutter/data/hub/hub_sync_keys.dart';
@@ -760,6 +761,115 @@ void main() {
     expect(history.single.position.inMilliseconds, 42000);
     expect(history.single.duration.inMilliseconds, 180000);
     expect(pushed, isFalse, reason: 'pull must not trigger a push');
+  });
+
+  test('pulled favorite replaces a stale local copy and tombstone clears it',
+      () async {
+    const baseUrl = 'https://duplicate.test/api.php/provide/vod';
+    await repository.saveSource(const MediaSource(
+      id: 'source-a',
+      name: '来源 A',
+      type: MediaSourceType.macCmsApi,
+      baseUrl: baseUrl,
+    ));
+    await repository.saveSource(const MediaSource(
+      id: 'source-b',
+      name: '来源 B',
+      type: MediaSourceType.macCmsApi,
+      baseUrl: baseUrl,
+    ));
+    const first = MediaItem(
+      id: 'source-a:42',
+      sourceId: 'source-a',
+      sourceName: '来源 A',
+      remoteId: '42',
+      title: '沙丘2',
+      description: '',
+      year: 2026,
+      kind: MediaKind.movie,
+      posterUrl: 'https://duplicate.test/dune.jpg',
+      backdropUrl: '',
+      genres: const [],
+      rating: 0,
+      duration: Duration.zero,
+    );
+    const second = MediaItem(
+      id: 'source-b:42',
+      sourceId: 'source-b',
+      sourceName: '来源 B',
+      remoteId: '42',
+      title: '沙丘2',
+      description: '',
+      year: 2026,
+      kind: MediaKind.movie,
+      posterUrl: 'https://duplicate.test/dune.jpg',
+      backdropUrl: '',
+      genres: const [],
+      rating: 0,
+      duration: Duration.zero,
+    );
+    await repository.setFavorite(first, true);
+    await repository.setFavorite(second, true);
+    final db = await repository.hubDatabase;
+    // setFavorite already collapses the two rows (same source address and id), and
+    // which one survives depends on timing. Re-add the other one as a legacy row, so
+    // the test does not depend on which row survived.
+    final survivor = (await db.query('favorites')).single['media_id'] as String;
+    await db.insert('favorites', {
+      'media_id': survivor == first.id ? second.id : first.id,
+      'created_at': 1,
+    });
+    expect(await db.query('favorites'), hasLength(2));
+
+    final key = hubMediaKey(
+      sourceKey: hubSourceKey(baseUrl),
+      vodId: '42',
+    );
+    var deleted = false;
+    final api = HubSyncApi(
+      credentials: await boundCredentials(),
+      client: MockClient((request) async {
+        if (request.url.path.endsWith('/device/settings')) {
+          return envelope(200, {
+            'tmdb_key': null,
+            'preferences': {'tmdb_language': 'zh-CN', 'include_adult': false},
+            'updated_at': 1,
+          });
+        }
+        if (request.url.path.endsWith('/device/sync/pull')) {
+          return envelope(200, {
+            'items': [
+              {
+                'entity': 'favorite',
+                'key': key,
+                'updated_at':
+                    deleted ? DateTime.utc(2030).millisecondsSinceEpoch : 1000,
+                'deleted': deleted,
+                'payload': deleted
+                    ? null
+                    : {
+                        'title': '沙丘2',
+                        'category': '电影',
+                        'added_at': 1000,
+                      },
+              },
+            ],
+            'next_seq': deleted ? 2 : 1,
+            'generation': 1,
+            'has_more': false,
+          });
+        }
+        return envelope(404, null, code: 40400);
+      }),
+    );
+    final engine = HubSyncEngine(repository: repository, api: api);
+
+    await engine.pullAndApply(trigger: 'manual_pull');
+    expect(await db.query('favorites'), hasLength(1));
+
+    deleted = true;
+    await engine.pullAndApply(trigger: 'manual_pull');
+    expect(await db.query('favorites'), isEmpty);
   });
 
   test('pull does not push even when local source rows are invalid', () async {

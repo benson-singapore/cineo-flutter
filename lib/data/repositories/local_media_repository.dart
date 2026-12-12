@@ -14,6 +14,7 @@ import '../../core/models/paged_media.dart';
 import '../../core/models/source_group_config.dart';
 import '../../core/models/source_search_progress.dart';
 import '../download/download_directory.dart';
+import '../hub/hub_sync_keys.dart';
 import '../remote/mac_cms_client.dart';
 import '../remote/media_category_adapter.dart';
 import 'media_repository.dart';
@@ -311,7 +312,12 @@ class LocalMediaRepository implements MediaRepository {
 
   @override
   Future<List<MediaItem>> favorites() async {
-    final rows = await (await _db).query(
+    final database = await _db;
+    // A source that was re-added or stored under a second local row can leave
+    // the same Hub favorite in two rows. Keep one without touching other
+    // sources, then read the remaining user-visible items.
+    await removeDuplicateFavorites(database);
+    final rows = await database.query(
       'favorites',
       orderBy: 'created_at DESC',
     );
@@ -375,14 +381,19 @@ class LocalMediaRepository implements MediaRepository {
 
   @override
   Future<bool> isFavorite(String mediaId) async {
-    final rows = await (await _db).query(
+    final database = await _db;
+    final exact = await database.query(
       'favorites',
       columns: ['media_id'],
       where: 'media_id = ?',
       whereArgs: [mediaId],
       limit: 1,
     );
-    return rows.isNotEmpty;
+    if (exact.isNotEmpty) return true;
+    final identity = await _favoriteIdentityForMedia(database, mediaId);
+    if (identity == null) return false;
+    final rows = await _favoriteIdentityRows(database);
+    return rows.any((row) => _favoriteRowIdentity(row) == identity);
   }
 
   @override
@@ -398,13 +409,141 @@ class LocalMediaRepository implements MediaRepository {
         },
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
+      await removeDuplicateFavorites(database);
     } else {
+      // Removing one copy of the same Hub favorite removes its stale copies,
+      // but never a favorite under a different source address.
+      await removeFavoriteIdentity(database, media.id);
+    }
+  }
+
+  /// Keeps one visible favorite for each normalized source address plus remote
+  /// id. Ambiguous rows without a known source or remote id are left untouched.
+  static Future<int> removeDuplicateFavorites(DatabaseExecutor database) async {
+    final rows = await _favoriteIdentityRows(database);
+    final groups = <String, List<Map<String, Object?>>>{};
+    for (final row in rows) {
+      final identity = _favoriteRowIdentity(row);
+      if (identity == null) continue;
+      groups.putIfAbsent(identity, () => []).add(row);
+    }
+    var removed = 0;
+    for (final group in groups.values) {
+      if (group.length < 2) continue;
+      group.sort(_compareFavoriteRows);
+      for (final duplicate in group.skip(1)) {
+        removed += await database.delete(
+          'favorites',
+          where: 'media_id = ?',
+          whereArgs: [duplicate['media_id']],
+        );
+      }
+    }
+    return removed;
+  }
+
+  /// Deletes favorites that share the target's Hub identity. When
+  /// [notNewerThan] is set, a newer local favorite is preserved.
+  static Future<void> removeFavoriteIdentity(
+    DatabaseExecutor database,
+    String mediaId, {
+    int? notNewerThan,
+  }) async {
+    final identity = await _favoriteIdentityForMedia(database, mediaId);
+    if (identity == null) {
       await database.delete(
         'favorites',
         where: 'media_id = ?',
-        whereArgs: [media.id],
+        whereArgs: [mediaId],
+      );
+      return;
+    }
+    for (final row in await _favoriteIdentityRows(database)) {
+      if (_favoriteRowIdentity(row) != identity) continue;
+      final createdAt = (row['created_at'] as num?)?.toInt() ?? 0;
+      if (notNewerThan != null && createdAt > notNewerThan) continue;
+      await database.delete(
+        'favorites',
+        where: 'media_id = ?',
+        whereArgs: [row['media_id']],
       );
     }
+  }
+
+  static Future<String?> _favoriteIdentityForMedia(
+    DatabaseExecutor database,
+    String mediaId,
+  ) async {
+    final rows = await database.rawQuery('''
+      SELECT m.remote_id AS remote_id, s.base_url AS base_url
+      FROM media_snapshots m
+      LEFT JOIN sources s ON s.id = m.source_id
+      WHERE m.media_id = ?
+      LIMIT 1
+    ''', [mediaId]);
+    if (rows.isEmpty) return null;
+    return _favoriteIdentity(
+      rows.single['base_url'] as String?,
+      rows.single['remote_id'] as String?,
+    );
+  }
+
+  static Future<List<Map<String, Object?>>> _favoriteIdentityRows(
+    DatabaseExecutor database,
+  ) =>
+      database.rawQuery('''
+        SELECT f.media_id AS media_id,
+               f.created_at AS created_at,
+               m.remote_id AS remote_id,
+               m.title AS title,
+               m.poster_url AS poster_url,
+               s.base_url AS base_url
+        FROM favorites f
+        LEFT JOIN media_snapshots m ON m.media_id = f.media_id
+        LEFT JOIN sources s ON s.id = m.source_id
+      ''');
+
+  static String? _favoriteRowIdentity(Map<String, Object?> row) =>
+      _favoriteIdentity(
+        row['base_url'] as String?,
+        row['remote_id'] as String?,
+      );
+
+  static String? _favoriteIdentity(String? baseUrl, String? remoteId) {
+    if (baseUrl == null ||
+        baseUrl.trim().isEmpty ||
+        remoteId == null ||
+        remoteId.isEmpty) {
+      return null;
+    }
+    try {
+      return '${hubSourceKey(baseUrl)}:$remoteId';
+    } on FormatException {
+      return null;
+    }
+  }
+
+  /// Prefer the row with real metadata, then the most recent favorite, so a
+  /// generic Hub placeholder never replaces a locally loaded title or poster.
+  static int _compareFavoriteRows(
+    Map<String, Object?> left,
+    Map<String, Object?> right,
+  ) {
+    final byQuality =
+        _favoriteRowQuality(right).compareTo(_favoriteRowQuality(left));
+    if (byQuality != 0) return byQuality;
+    final byTime = ((right['created_at'] as num?)?.toInt() ?? 0)
+        .compareTo((left['created_at'] as num?)?.toInt() ?? 0);
+    if (byTime != 0) return byTime;
+    return (left['media_id'] as String).compareTo(right['media_id'] as String);
+  }
+
+  static int _favoriteRowQuality(Map<String, Object?> row) {
+    var quality = 0;
+    final title = (row['title'] as String? ?? '').trim();
+    if (title.isNotEmpty && title != 'Hub 媒体') quality += 2;
+    if ((row['poster_url'] as String? ?? '').trim().isNotEmpty) quality += 1;
+    return quality;
   }
 
   @override
