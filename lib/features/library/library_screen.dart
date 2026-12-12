@@ -17,6 +17,7 @@ class LibraryScreen extends StatefulWidget {
     required this.mode,
     this.includeAdultHistory = true,
     this.onMediaTap,
+    this.onFavoriteRemoved,
     this.onSourceChanged,
   });
 
@@ -24,6 +25,9 @@ class LibraryScreen extends StatefulWidget {
   final LibraryContentMode mode;
   final bool includeAdultHistory;
   final Future<void> Function(MediaItem)? onMediaTap;
+
+  /// Called after a favorite is removed locally, so the Hub can be told too.
+  final void Function(MediaItem media)? onFavoriteRemoved;
   final Stream<void>?
       onSourceChanged; // Stream to trigger refresh when source changes
 
@@ -147,6 +151,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
   Future<void> _removeFavorite(MediaItem media) async {
     try {
       await widget.repository.setFavorite(media, false);
+      widget.onFavoriteRemoved?.call(media);
       await _load();
     } catch (_) {
       if (!mounted) return;
@@ -261,8 +266,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
           if (widget.mode == LibraryContentMode.history)
             IconButton(
               tooltip: _showHiddenHistory ? '查看未隐藏记录' : '查看已隐藏记录',
-              onPressed: () => setState(() => _showHiddenHistory = !_showHiddenHistory),
-              icon: Icon(_showHiddenHistory ? Icons.visibility_off_rounded : Icons.visibility_rounded),
+              onPressed: () =>
+                  setState(() => _showHiddenHistory = !_showHiddenHistory),
+              icon: Icon(_showHiddenHistory
+                  ? Icons.visibility_off_rounded
+                  : Icons.visibility_rounded),
             ),
           if (widget.mode == LibraryContentMode.history && _history.isNotEmpty)
             IconButton(
@@ -350,7 +358,10 @@ class _MediaGrid extends StatelessWidget {
 
 class _HistoryList extends StatelessWidget {
   const _HistoryList(
-      {required this.entries, this.onTap, required this.onDelete, this.onToggleHidden});
+      {required this.entries,
+      this.onTap,
+      required this.onDelete,
+      this.onToggleHidden});
 
   final List<_HistoryEntry> entries;
   final Future<void> Function(MediaItem)? onTap;
@@ -372,7 +383,9 @@ class _HistoryList extends StatelessWidget {
           entry: entry,
           onTap: onTap == null ? null : () => onTap!(entry.media),
           onDelete: () => onDelete(entry.media.id),
-          onToggleHidden: onToggleHidden == null ? null : () => onToggleHidden!(entry.media.id),
+          onToggleHidden: onToggleHidden == null
+              ? null
+              : () => onToggleHidden!(entry.media.id),
         );
       },
     );
@@ -417,8 +430,9 @@ class _MediaTileState extends State<_MediaTile> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          AspectRatio(
-            aspectRatio: widget.coverMode.posterAspectRatio,
+          // The cover takes the height left after the text, so the tile never
+          // overflows the grid cell whatever the text height is.
+          Expanded(
             child: Stack(
               fit: StackFit.expand,
               children: [
@@ -487,7 +501,11 @@ class _MediaTileState extends State<_MediaTile> {
 }
 
 class _HistoryTile extends StatefulWidget {
-  const _HistoryTile({required this.entry, this.onTap, required this.onDelete, this.onToggleHidden});
+  const _HistoryTile(
+      {required this.entry,
+      this.onTap,
+      required this.onDelete,
+      this.onToggleHidden});
 
   final _HistoryEntry entry;
   final Future<void> Function()? onTap;
@@ -577,8 +595,11 @@ class _HistoryTileState extends State<_HistoryTile> {
                         IconButton(
                           tooltip: widget.entry.progress.isHidden ? '显示' : '隐藏',
                           onPressed: widget.onToggleHidden,
-                          icon: Icon(widget.entry.progress.isHidden ? Icons.visibility_off_rounded : Icons.visibility_rounded),
-                          constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+                          icon: Icon(widget.entry.progress.isHidden
+                              ? Icons.visibility_off_rounded
+                              : Icons.visibility_rounded),
+                          constraints: const BoxConstraints.tightFor(
+                              width: 40, height: 40),
                           padding: EdgeInsets.zero,
                           iconSize: 20,
                         ),
@@ -586,7 +607,8 @@ class _HistoryTileState extends State<_HistoryTile> {
                         tooltip: '删除此记录',
                         onPressed: widget.onDelete,
                         icon: const Icon(Icons.delete_outline_rounded),
-                        constraints: const BoxConstraints.tightFor(width: 40, height: 40),
+                        constraints: const BoxConstraints.tightFor(
+                            width: 40, height: 40),
                         padding: EdgeInsets.zero,
                         iconSize: 20,
                       ),

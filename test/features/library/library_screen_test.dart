@@ -172,4 +172,35 @@ void main() {
     expect(find.text('我的收藏视频'), findsNothing);
     expect(find.text('还没有收藏内容'), findsOneWidget);
   });
+
+  testWidgets('favorite tiles fit their grid cells on phone sizes',
+      (tester) async {
+    final repository = _FakeMediaRepository([
+      for (var i = 0; i < 6; i++) _media('favorite-$i', '很长很长的收藏标题用于检查布局溢出 $i'),
+    ]);
+    addTearDown(tester.view.resetPhysicalSize);
+
+    // Several phone widths, so the grid cell height changes; any RenderFlex
+    // overflow is reported as a test error.
+    for (final size in const [
+      Size(320, 640),
+      Size(360, 740),
+      Size(412, 915),
+    ]) {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: LibraryScreen(
+            repository: repository,
+            mode: LibraryContentMode.favorites,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(tester.takeException(), isNull, reason: 'size $size');
+      expect(find.byType(GridView), findsOneWidget);
+    }
+  });
 }
