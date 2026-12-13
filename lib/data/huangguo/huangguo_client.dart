@@ -73,7 +73,8 @@ class HuangguoSeason {
   final bool upcoming;
 
   /// The text on the season switch: the label ("第1季"), else the title.
-  String get displayName => label.isNotEmpty ? label : (title.isNotEmpty ? title : seriesId);
+  String get displayName =>
+      label.isNotEmpty ? label : (title.isNotEmpty ? title : seriesId);
 }
 
 /// Accepts the address with or without a trailing slash or `/api/v1`.
@@ -90,6 +91,110 @@ String? normalizeHuangguoBaseUrl(String raw) {
   return trimmed.replaceAll(RegExp(r'/+$'), '');
 }
 
+/// One resolution of an episode, such as 720p. [url] may expire, so fetch it before playback.
+class HuangguoQuality {
+  const HuangguoQuality({required this.name, required this.url});
+  final String name;
+  final Uri url;
+}
+
+/// Height in pixels of a name such as "720p". Anything else is unknown: its meaning is never guessed.
+int? huangguoHeight(String name) {
+  final match = RegExp(r'^(\d{3,4})[pP]$').firstMatch(name.trim());
+  return match == null ? null : int.tryParse(match.group(1)!);
+}
+
+/// Recognised resolutions, highest first. Unknown names follow; if nothing is recognised,
+/// the service's default comes first and the rest keep the service's order.
+List<HuangguoQuality> orderHuangguoQualities(
+    List<HuangguoQuality> qualities, String? defaultName) {
+  final known = [
+    for (final q in qualities)
+      if (huangguoHeight(q.name) != null) q
+  ];
+  final unknown = [
+    for (final q in qualities)
+      if (huangguoHeight(q.name) == null) q
+  ];
+  if (known.isEmpty) {
+    return [
+      ...qualities.where((q) => q.name == defaultName),
+      ...qualities.where((q) => q.name != defaultName),
+    ];
+  }
+  known.sort(
+      (a, b) => huangguoHeight(b.name)!.compareTo(huangguoHeight(a.name)!));
+  return [...known, ...unknown];
+}
+
+/// The rendition to play for one episode. [choice] is the viewer's pick for the series, or null.
+/// 1. An exact name match wins.
+/// 2. A recognised pick this episode lacks falls back to the closest lower resolution, else the closest higher one.
+/// 3. No usable pick: the highest recognised resolution, or the first (service default) when none is recognised.
+HuangguoQuality chooseHuangguoQuality(
+    List<HuangguoQuality> options, String? choice) {
+  for (final option in options) {
+    if (option.name == choice) return option;
+  }
+  final wanted = choice == null ? null : huangguoHeight(choice);
+  final known = [
+    for (final option in options)
+      if (huangguoHeight(option.name) != null) option,
+  ];
+  if (wanted != null && known.isNotEmpty) {
+    HuangguoQuality? lower;
+    HuangguoQuality? higher;
+    for (final option in known) {
+      final height = huangguoHeight(option.name)!;
+      if (height <= wanted &&
+          (lower == null || height > huangguoHeight(lower.name)!)) {
+        lower = option;
+      }
+      if (height > wanted &&
+          (higher == null || height < huangguoHeight(higher.name)!)) {
+        higher = option;
+      }
+    }
+    return lower ?? higher!;
+  }
+  HuangguoQuality? best;
+  for (final option in known) {
+    if (best == null ||
+        huangguoHeight(option.name)! > huangguoHeight(best.name)!) {
+      best = option;
+    }
+  }
+  return best ?? options.first;
+}
+
+/// The viewer's resolution pick per series (the id the service calls a series; each season has its own).
+/// It applies only to that series and lives in memory, so a restart goes back to the highest resolution.
+class HuangguoQualityChoices {
+  final Map<String, String> _picks = {};
+
+  String? forSeries(String seriesId) => _picks[seriesId];
+
+  /// A null [name] clears the pick for the series.
+  void choose(String seriesId, String? name) {
+    if (name == null) {
+      _picks.remove(seriesId);
+    } else {
+      _picks[seriesId] = name;
+    }
+  }
+}
+
+/// The app-wide pick store. Starts empty on every launch.
+final huangguoQualityChoices = HuangguoQualityChoices();
+
+const Duration _qualityCacheTtl = Duration(minutes: 5);
+
+class _CachedQualities {
+  const _CachedQualities(this.at, this.qualities);
+  final DateTime at;
+  final List<HuangguoQuality> qualities;
+}
+
 /// Read-only client for the 红果短剧 API. Keys are sent only to the configured host.
 class HuangguoClient {
   HuangguoClient(this.config, {http.Client? httpClient})
@@ -97,6 +202,7 @@ class HuangguoClient {
 
   final HuangguoConfig config;
   final http.Client _http;
+  final Map<String, _CachedQualities> _qualityCache = {};
 
   Future<List<HuangguoGenre>> genres() async {
     final groups = _list(await _get('/api/v1/category/selectors'));
@@ -130,7 +236,8 @@ class HuangguoClient {
   /// Seasons of a series. Null, empty or missing data gives an empty list,
   /// meaning there is no season switch and the series id itself is used.
   Future<List<HuangguoSeason>> seasons(String seriesId) async {
-    final items = _list(await _get('/api/v1/series/${Uri.encodeComponent(seriesId)}/seasons'));
+    final items = _list(
+        await _get('/api/v1/series/${Uri.encodeComponent(seriesId)}/seasons'));
     return [
       for (final item in items.whereType<Map<String, Object?>>())
         if (_str(item['seriesId']).isNotEmpty)
@@ -145,7 +252,8 @@ class HuangguoClient {
 
   /// Locked episodes are not playable, so they are left out of the list.
   Future<List<HuangguoEpisode>> episodes(String seriesId) async {
-    final items = _list(await _get('/api/v1/series/${Uri.encodeComponent(seriesId)}/episodes'));
+    final items = _list(
+        await _get('/api/v1/series/${Uri.encodeComponent(seriesId)}/episodes'));
     return [
       for (final item in items.whereType<Map<String, Object?>>())
         if (item['locked'] != true && _str(item['videoId']).isNotEmpty)
@@ -159,12 +267,21 @@ class HuangguoClient {
 
   /// Series synopsis: the `intro` field of the series detail, not of the episode list.
   Future<String> intro(String seriesId) async {
-    final info = _map(await _get('/api/v1/series/${Uri.encodeComponent(seriesId)}'));
+    final info =
+        _map(await _get('/api/v1/series/${Uri.encodeComponent(seriesId)}'));
     return _str(info['intro']).trim();
   }
 
-  /// Play addresses expire after about 15 minutes, so call this right before playback.
-  Future<Uri> playUrl({required String videoId, required String seriesId}) async {
+  /// Renditions of one episode, the service's default first, then the rest in service order.
+  /// Play addresses expire after about 15 minutes, so the list is only cached for a few minutes.
+  Future<List<HuangguoQuality>> qualities(
+      {required String videoId, required String seriesId}) async {
+    final key = '$seriesId|$videoId';
+    final cached = _qualityCache[key];
+    if (cached != null &&
+        DateTime.now().difference(cached.at) < _qualityCacheTtl) {
+      return cached.qualities;
+    }
     final info = _map(await _get(
       '/api/v1/episodes/${Uri.encodeComponent(videoId)}/play',
       {'seriesId': seriesId},
@@ -176,21 +293,38 @@ class HuangguoClient {
     if (qualities.isEmpty) throw const HuangguoException('这一集暂时没有可播放的地址');
     // Prefer H.264: the phone player may not decode HEVC/AV1 sources.
     final h264 = qualities
-        .where((quality) => _str(quality['codec']).toLowerCase().contains('264'))
+        .where(
+            (quality) => _str(quality['codec']).toLowerCase().contains('264'))
         .toList(growable: false);
     final pool = h264.isNotEmpty ? h264 : qualities;
-    final chosen = pool.firstWhere(
-      (quality) => quality['name'] == info['default'],
-      orElse: () => pool.first,
-    );
-    return Uri.parse(config.baseUrl).resolveUri(Uri.parse(_str(chosen['url'])));
+    final defaultName = _str(info['default']);
+    final ordered = orderHuangguoQualities([
+      for (final quality in pool)
+        HuangguoQuality(
+          name: _str(quality['name']),
+          url: Uri.parse(config.baseUrl)
+              .resolveUri(Uri.parse(_str(quality['url']))),
+        ),
+    ], defaultName);
+    _qualityCache[key] = _CachedQualities(DateTime.now(), ordered);
+    return ordered;
+  }
+
+  /// The address of the rendition chosen by [quality] (see [chooseHuangguoQuality]).
+  Future<Uri> playUrl(
+      {required String videoId,
+      required String seriesId,
+      String? quality}) async {
+    final options = await qualities(videoId: videoId, seriesId: seriesId);
+    return chooseHuangguoQuality(options, quality).url;
   }
 
   void close() => _http.close();
 
   HuangguoPage _page(Object? payload) {
     final map = _map(payload);
-    final items = (map['items'] as List? ?? const []).whereType<Map<String, Object?>>();
+    final items =
+        (map['items'] as List? ?? const []).whereType<Map<String, Object?>>();
     final videos = [
       for (final item in items)
         if (_str(item['id']).isNotEmpty)
@@ -205,13 +339,16 @@ class HuangguoClient {
     return HuangguoPage(videos: videos, cursor: cursor.isEmpty ? null : cursor);
   }
 
-  Future<Object?> _get(String path, [Map<String, String> query = const {}]) async {
-    final uri = Uri.parse(config.baseUrl + path).replace(queryParameters: query.isEmpty ? null : query);
+  Future<Object?> _get(String path,
+      [Map<String, String> query = const {}]) async {
+    final uri = Uri.parse(config.baseUrl + path)
+        .replace(queryParameters: query.isEmpty ? null : query);
     final request = http.Request('GET', uri)
       ..followRedirects = false
       ..headers['Accept'] = 'application/json'
       ..headers['X-API-Key'] = config.apiKey;
-    final streamed = await _http.send(request).timeout(const Duration(seconds: 20));
+    final streamed =
+        await _http.send(request).timeout(const Duration(seconds: 20));
     final body = await streamed.stream.bytesToString();
     final status = streamed.statusCode;
     if (status < 200 || status > 299) {

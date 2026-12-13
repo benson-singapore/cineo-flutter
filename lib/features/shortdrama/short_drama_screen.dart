@@ -435,11 +435,22 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
 
   String _episodeLabel(HuangguoEpisode episode) => '第 ${episode.index} 集';
 
+  /// The season tag of the selected season, saved with its history ("第2季").
+  String get _seasonTag {
+    for (final season in _seasons) {
+      if (season.seriesId != _seriesId) continue;
+      return season.label.isNotEmpty ? season.label : season.title;
+    }
+    return '';
+  }
+
   PlaybackOption _optionFor(HuangguoEpisode episode, String url) =>
       PlaybackOption(
         id: episode.videoId,
         sourceId: 'huangguo',
-        label: _episodeLabel(episode),
+        label: _seasonTag.isEmpty
+            ? _episodeLabel(episode)
+            : '${_seasonTag.trim()} ${_episodeLabel(episode)}',
         url: url,
         quality: _sourceName,
       );
@@ -449,12 +460,31 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
           String seriesId) =>
       (option) => _resolveOption(option, seriesId);
 
+  /// Resolution list and choice for the player, bound to the same season as [_resolverFor].
+  PlaybackQualityControl _qualityControlFor(String seriesId) =>
+      PlaybackQualityControl(
+        load: (option) async {
+          final options = await widget.client.qualities(
+            videoId: option.id,
+            seriesId: seriesId,
+          );
+          final choice = huangguoQualityChoices.forSeries(seriesId);
+          return PlaybackQualityOptions(
+            names: [for (final quality in options) quality.name],
+            active: chooseHuangguoQuality(options, choice).name,
+            choice: choice,
+          );
+        },
+        choose: (name) => huangguoQualityChoices.choose(seriesId, name),
+      );
+
   Future<PlaybackOption> _resolveOption(
       PlaybackOption option, String seriesId) async {
     // Fetched when the episode is opened: play addresses expire after about 15 minutes.
     final url = await widget.client.playUrl(
       videoId: option.id,
       seriesId: seriesId,
+      quality: huangguoQualityChoices.forSeries(seriesId),
     );
     return PlaybackOption(
       id: option.id,
@@ -519,6 +549,7 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
           onProgressFlush: widget.onProgressFlush,
           episodeId: option.id,
           resolveOption: _resolverFor(seriesId),
+          qualityControl: _qualityControlFor(seriesId),
         ),
       ));
       if (mounted) await _loadHistory();

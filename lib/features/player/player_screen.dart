@@ -54,6 +54,13 @@ Duration seekPositionBy({
 }
 
 String episodeDisplayLabel(PlaybackOption option) {
+  // A season tag such as "第二季" stays in front, so episodes of different
+  // seasons of one series can be told apart in the history.
+  final seasoned =
+      RegExp(r'^(第\S+季)\s*第\s*(\d+)\s*集').firstMatch(option.label.trim());
+  if (seasoned != null) {
+    return '${seasoned.group(1)} 第${int.parse(seasoned.group(2)!)}集';
+  }
   final match = RegExp(r'第\s*(\d+)\s*集').firstMatch(option.label);
   final episodeNumber = int.tryParse(match?.group(1) ?? '');
   if (episodeNumber != null) return '第$episodeNumber集';
@@ -159,6 +166,35 @@ VideoFormat? playbackFormatHintForOption(PlaybackOption option) {
 
 enum _PlayerOrientation { portrait, landscape }
 
+/// What the player shows for the resolution of one episode.
+class PlaybackQualityOptions {
+  const PlaybackQualityOptions({
+    required this.names,
+    required this.active,
+    required this.choice,
+  });
+
+  /// Resolution names, highest first.
+  final List<String> names;
+
+  /// The resolution this episode plays.
+  final String? active;
+
+  /// The viewer's pick for the series, or null.
+  final String? choice;
+}
+
+/// Lets the player list and switch the resolution. The caller stores the pick per series;
+/// the resolver reads it when an episode is loaded.
+class PlaybackQualityControl {
+  const PlaybackQualityControl({required this.load, required this.choose});
+
+  final Future<PlaybackQualityOptions> Function(PlaybackOption option) load;
+
+  /// Stores the pick for the series; null clears it.
+  final void Function(String? name) choose;
+}
+
 class PlayerScreen extends StatefulWidget {
   const PlayerScreen({
     super.key,
@@ -183,6 +219,7 @@ class PlayerScreen extends StatefulWidget {
     this.localSourceForOption,
     this.onLocalPlaybackError,
     this.localOnly = false,
+    this.qualityControl,
   });
 
   final MediaItem media;
@@ -198,6 +235,7 @@ class PlayerScreen extends StatefulWidget {
   /// Options from the currently selected playback line, in episode order.
   /// The old single-option call remains valid when this is omitted.
   final List<PlaybackOption> episodes;
+
   /// Called before an episode is loaded, to fetch a fresh address for it
   /// (used by sources whose play addresses expire).
   final Future<PlaybackOption> Function(PlaybackOption option)? resolveOption;
@@ -238,6 +276,9 @@ class PlayerScreen extends StatefulWidget {
   /// remote playback URL. This is used by the cache manager's play action.
   final bool localOnly;
 
+  /// Optional resolution picker, for sources that offer several renditions per episode.
+  final PlaybackQualityControl? qualityControl;
+
   @override
   State<PlayerScreen> createState() => _PlayerScreenState();
 }
@@ -252,8 +293,13 @@ class _PlayerScreenState extends State<PlayerScreen>
   Timer? _saveTimer;
   Timer? _controlsHideTimer;
   String? _error;
+  // Where playback should resume when the user retries a failed rendition.
+  Duration? _errorPosition;
   bool _controlsVisible = true;
   double _playbackSpeed = 1;
+  List<String> _qualityNames = const [];
+  String? _activeQualityName;
+  String? _qualityChoice;
   bool? _lastIsPlaying;
   int _loadGeneration = 0;
   _PlayerOrientation _orientation = _PlayerOrientation.portrait;
@@ -363,7 +409,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     return Duration.zero;
   }
 
-  Future<void> _loadOption(
+  /// Returns false only when playback could not start; a load that was replaced
+  /// by a newer one counts as not failed.
+  Future<bool> _loadOption(
     PlaybackOption option, {
     bool initial = false,
     bool savePrevious = true,
@@ -377,7 +425,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       previousController.removeListener(_onControllerChanged);
       await previousController.dispose();
     }
-    if (!mounted || generation != _loadGeneration) return;
+    if (!mounted || generation != _loadGeneration) return true;
 
     final playbackUrls = playbackUrlCandidatesForOption(
       option,
@@ -388,6 +436,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       return true;
     }());
     _activeOption = option;
+    unawaited(_refreshQualityNames(option));
     _lastIsPlaying = null;
     _error = null;
 
@@ -412,12 +461,12 @@ class _PlayerScreenState extends State<PlayerScreen>
               initial: initial,
               generation: generation,
             );
-      if (loadedLocally) return;
+      if (loadedLocally) return true;
       if (widget.localOnly) {
         if (mounted && generation == _loadGeneration) {
           setState(() => _error = '本地缓存无法播放');
         }
-        return;
+        return false;
       }
     } else {
       assert(() {
@@ -430,7 +479,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         if (mounted && generation == _loadGeneration) {
           setState(() => _error = '本地缓存不存在');
         }
-        return;
+        return false;
       }
     }
 
@@ -441,7 +490,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           : 1;
 
       for (var attempt = 1; attempt <= attempts; attempt++) {
-        if (!mounted || generation != _loadGeneration) return;
+        if (!mounted || generation != _loadGeneration) return true;
 
         final controller = _networkControllerFor(playbackUrl, option);
         _controller = controller;
@@ -453,7 +502,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           if (!mounted || generation != _loadGeneration) {
             controller.removeListener(_onControllerChanged);
             await controller.dispose();
-            return;
+            return true;
           }
 
           await _finishControllerInitialization(
@@ -462,7 +511,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             initial: initial,
             positionOverride: positionOverride,
           );
-          return;
+          return true;
         } catch (error) {
           controller.removeListener(_onControllerChanged);
           if (identical(_controller, controller)) _controller = null;
@@ -476,7 +525,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             return true;
           }());
 
-          if (!mounted || generation != _loadGeneration) return;
+          if (!mounted || generation != _loadGeneration) return true;
           if (attempt < attempts) {
             await Future<void>.delayed(_playbackRetryDelay);
           }
@@ -497,6 +546,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (mounted && generation == _loadGeneration) {
       setState(() => _error = '此播放地址暂时无法播放');
     }
+    return false;
   }
 
   Future<String?> _resolveLocalPlaybackSource(
@@ -912,6 +962,102 @@ class _PlayerScreenState extends State<PlayerScreen>
     final controller = _initializedController;
     if (controller != null) await controller.setPlaybackSpeed(speed);
     if (mounted) setState(() {});
+  }
+
+  /// Loads the rendition list and the one in use for [option]; the list is shown only for this episode.
+  Future<void> _refreshQualityNames(PlaybackOption option) async {
+    final control = widget.qualityControl;
+    if (control == null) return;
+    PlaybackQualityOptions? loaded;
+    try {
+      loaded = await control.load(option);
+    } catch (_) {
+      loaded = null;
+    }
+    if (mounted && _activeOption?.id == option.id) {
+      setState(() {
+        _qualityNames = loaded?.names ?? const [];
+        _activeQualityName = loaded?.active;
+        _qualityChoice = loaded?.choice;
+      });
+    }
+  }
+
+  /// Switches the resolution for the series from the current episode on, keeping the playback position.
+  Future<void> _selectQuality(String name) async {
+    final control = widget.qualityControl;
+    final option = _activeOption;
+    final resolver = widget.resolveOption;
+    if (control == null || option == null || resolver == null) return;
+    // The choice shown in the menu, not the rendition that last failed, decides a no-op.
+    if (name == (_qualityChoice ?? _activeQualityName)) return;
+    _showControls();
+    final previous = _qualityChoice;
+    final position = _initializedController?.value.position ??
+        _errorPosition ??
+        Duration.zero;
+    control.choose(name);
+    setState(() => _qualityChoice = name);
+    var started = false;
+    try {
+      final target = await resolver(option);
+      if (!mounted) return;
+      started = await _loadOption(
+        target,
+        savePrevious: true,
+        positionOverride: position,
+      );
+    } catch (_) {
+      started = false;
+    }
+    if (started) _errorPosition = null;
+    if (!mounted || started) return;
+    // Put back the previous rendition for this series and keep playing it.
+    control.choose(previous);
+    setState(() => _qualityChoice = previous);
+    _showMessage('这个清晰度暂时无法播放');
+    _errorPosition = position;
+    try {
+      final restored = await resolver(option);
+      if (!mounted) return;
+      final replayed = await _loadOption(
+        restored,
+        savePrevious: false,
+        positionOverride: position,
+      );
+      if (replayed) {
+        _errorPosition = null;
+      } else if (mounted) {
+        setState(() => _error = kRestoreFailedMessage);
+      }
+    } catch (_) {
+      if (mounted) setState(() => _error = kRestoreFailedMessage);
+    }
+  }
+
+  /// Reloads the episode with the clarity currently chosen, at the same position.
+  /// The address is fetched again, since 红果 addresses expire.
+  Future<void> _retryCurrent() async {
+    final option = _activeOption;
+    if (option == null) return;
+    final position = _errorPosition ?? Duration.zero;
+    var target = option;
+    final resolver = widget.resolveOption;
+    if (resolver != null) {
+      try {
+        target = await resolver(option);
+      } catch (_) {
+        if (mounted) setState(() => _error = kRetryResolveFailedMessage);
+        return;
+      }
+    }
+    if (!mounted) return;
+    final started = await _loadOption(
+      target,
+      savePrevious: false,
+      positionOverride: position,
+    );
+    if (started) _errorPosition = null;
   }
 
   Future<void> _selectRelativeEpisode(int offset) async {
@@ -1376,9 +1522,13 @@ class _PlayerScreenState extends State<PlayerScreen>
             fit: StackFit.expand,
             children: [
               if (_error != null)
-                _PlayerFailure(
+                PlayerFailureView(
                   error: _error!,
                   onClose: () => Navigator.pop(context),
+                  onRetry: _activeOption == null ? null : _retryCurrent,
+                  qualityNames: _qualityNames,
+                  activeQuality: _qualityChoice ?? _activeQualityName,
+                  onQualityChanged: (name) => unawaited(_selectQuality(name)),
                 )
               else if (!isReady || controller == null)
                 const Center(
@@ -1442,6 +1592,10 @@ class _PlayerScreenState extends State<PlayerScreen>
                       onNext: () => _selectRelativeEpisode(1),
                       onSpeedChanged: _setPlaybackSpeed,
                       onOpenEpisodes: _openEpisodePanel,
+                      qualityNames: _qualityNames,
+                      activeQuality: _activeQualityName,
+                      onQualityChanged: (name) =>
+                          unawaited(_selectQuality(name)),
                       canSwitchSource: (widget.onSearchOtherSources != null ||
                               widget.onSearchOtherSourcesProgressively !=
                                   null) &&
@@ -2202,6 +2356,9 @@ class _PlayerControls extends StatelessWidget {
     required this.onPictureInPicture,
     required this.onControlsInteraction,
     required this.onToggleControls,
+    this.qualityNames = const [],
+    this.activeQuality,
+    this.onQualityChanged,
   });
 
   final VideoPlayerController? controller;
@@ -2230,6 +2387,9 @@ class _PlayerControls extends StatelessWidget {
   final VoidCallback? onPictureInPicture;
   final VoidCallback onControlsInteraction;
   final VoidCallback onToggleControls;
+  final List<String> qualityNames;
+  final String? activeQuality;
+  final ValueChanged<String>? onQualityChanged;
 
   @override
   Widget build(BuildContext context) {
@@ -2389,6 +2549,32 @@ class _PlayerControls extends StatelessWidget {
                               ),
                             ),
                           ),
+                          if (qualityNames.length > 1 &&
+                              onQualityChanged != null)
+                            PopupMenuButton<String>(
+                              tooltip: '清晰度',
+                              initialValue: activeQuality,
+                              onSelected: playbackControlsEnabled
+                                  ? onQualityChanged
+                                  : null,
+                              itemBuilder: (context) => [
+                                for (final name in qualityNames)
+                                  CheckedPopupMenuItem<String>(
+                                    value: name,
+                                    checked: name == activeQuality,
+                                    child: Text(name),
+                                  ),
+                              ],
+                              child: Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 12),
+                                child: Text(
+                                  activeQuality ?? '清晰度',
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.w700),
+                                ),
+                              ),
+                            ),
                           PopupMenuButton<double>(
                             tooltip: '播放速度',
                             initialValue: speed,
@@ -2503,11 +2689,30 @@ class _PictureInPictureButton extends StatelessWidget {
   }
 }
 
-class _PlayerFailure extends StatelessWidget {
-  const _PlayerFailure({required this.error, required this.onClose});
+/// Failure text shown when the previous clarity cannot be played or resolved again.
+const kRestoreFailedMessage = '这个清晰度和原清晰度都暂时无法播放，可重试或选择其他清晰度';
+
+/// Failure text shown when a retry cannot fetch a fresh playback address.
+const kRetryResolveFailedMessage = '暂时无法获取播放地址，请稍后重试';
+
+/// Shown when playback cannot start. Offers retry and, for 红果, the other clarities.
+class PlayerFailureView extends StatelessWidget {
+  const PlayerFailureView({
+    super.key,
+    required this.error,
+    required this.onClose,
+    this.onRetry,
+    this.qualityNames = const [],
+    this.activeQuality,
+    this.onQualityChanged,
+  });
 
   final String error;
   final VoidCallback onClose;
+  final VoidCallback? onRetry;
+  final List<String> qualityNames;
+  final String? activeQuality;
+  final ValueChanged<String>? onQualityChanged;
 
   @override
   Widget build(BuildContext context) => Center(
@@ -2522,9 +2727,37 @@ class _PlayerFailure extends StatelessWidget {
                 color: CineoColors.textSecondary,
               ),
               const SizedBox(height: 16),
-              Text(error),
+              Text(error, textAlign: TextAlign.center),
               const SizedBox(height: 16),
-              FilledButton(onPressed: onClose, child: const Text('返回详情')),
+              if (onRetry != null)
+                FilledButton(onPressed: onRetry, child: const Text('重试')),
+              if (onQualityChanged != null && qualityNames.length > 1) ...[
+                const SizedBox(height: 16),
+                const Text('选择其他清晰度',
+                    style: TextStyle(color: CineoColors.textSecondary)),
+                const SizedBox(height: 8),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final name in qualityNames)
+                      OutlinedButton(
+                        key: ValueKey('failure-quality-$name'),
+                        style: name == activeQuality
+                            ? OutlinedButton.styleFrom(
+                                backgroundColor: CineoColors.primary,
+                                foregroundColor: Colors.black,
+                              )
+                            : null,
+                        onPressed: () => onQualityChanged!(name),
+                        child: Text(name),
+                      ),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 16),
+              OutlinedButton(onPressed: onClose, child: const Text('返回详情')),
             ],
           ),
         ),
