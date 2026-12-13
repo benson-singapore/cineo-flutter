@@ -937,6 +937,7 @@ class _CineoShellState extends State<CineoShell> {
           onMediaTap: _openMedia,
           onFavoriteRemoved: (media) =>
               widget.hubSyncTriggers.favoriteChanged(media, false),
+          onHuangguoSeasonRemoved: widget.hubSyncEngine.removeHuangguoSeason,
           onSourceChanged: _sourceChangedController.stream,
         ),
       ),

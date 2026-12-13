@@ -684,6 +684,15 @@ class LocalMediaRepository implements MediaRepository {
   }
 
   @override
+  Future<void> removeProgress(String mediaId, String episodeId) async {
+    await (await _db).delete(
+      'progress',
+      where: 'media_id = ? AND episode_id = ?',
+      whereArgs: [mediaId, episodeId],
+    );
+  }
+
+  @override
   Future<void> clearHistory() async {
     await (await _db).delete('progress');
   }

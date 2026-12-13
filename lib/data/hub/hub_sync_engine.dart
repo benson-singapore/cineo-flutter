@@ -215,6 +215,71 @@ class HubSyncEngine {
     await _pushSingle(db, 'progress', key, 'auto_progress');
   }
 
+  /// Deletes one 红果 season's current history here and on the Hub.
+  ///
+  /// Only the canonical season history (`sourceKey:seriesId`) is tombstoned.
+  /// Episode progress and legacy per-episode records stay on the Hub; local
+  /// copies older than the deletion are ignored when pulled again, so they
+  /// cannot bring the season back. Newer watches rebuild the season history.
+  Future<void> removeHuangguoSeason(String seriesId) async {
+    final db = await repository.hubDatabase;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    await _removeHuangguoSeasonLocal(db, seriesId, now);
+    final base = await huangguoBaseUrl?.call();
+    if (base == null) return;
+    final key = hubMediaKey(sourceKey: hubSourceKey(base), vodId: seriesId);
+    await enqueue(
+        db,
+        SyncEnvelope(
+            entity: 'history',
+            key: key,
+            updatedAt: now,
+            deleted: true,
+            payload: null));
+    try {
+      await _pushSingle(db, 'history', key, 'manual_history_delete');
+    } on StateError {
+      // A push is already running. The tombstone is queued in the outbox, so
+      // that run or the next push sends it; the local delete is kept.
+    }
+  }
+
+  /// Removes the season's local rows written at or before [untilMs] and
+  /// remembers the deletion time. Unsent progress in the outbox is kept: the
+  /// Hub stores it but does not rebuild the deleted season history from it.
+  Future<void> _removeHuangguoSeasonLocal(
+      DatabaseExecutor db, String seriesId, int untilMs) async {
+    await db.delete('progress',
+        where: 'media_id=? AND updated_at<=?',
+        whereArgs: ['huangguo:$seriesId', untilMs]);
+    final previous = await _huangguoSeasonRemovedAt(db, seriesId);
+    if (previous == null || untilMs > previous) {
+      await _writeState(db, _huangguoSeasonRemovedKey(seriesId), '$untilMs');
+    }
+  }
+
+  static String _huangguoSeasonRemovedKey(String seriesId) =>
+      'huangguo_season_removed:$seriesId';
+
+  Future<int?> _huangguoSeasonRemovedAt(
+      DatabaseExecutor db, String seriesId) async {
+    final value = await _state(db, _huangguoSeasonRemovedKey(seriesId));
+    return value == null ? null : int.tryParse(value);
+  }
+
+  /// Applies a pulled 红果 season history. Only a deletion matters here: the
+  /// season's current history is derived locally from its episode progress.
+  Future<bool> _applyHuangguoSeasonHistory(
+      DatabaseExecutor db, SyncEnvelope item, List<String> parts) async {
+    final base = await huangguoBaseUrl?.call();
+    if (base == null || parts.length != 2) return false;
+    if (parts[0] != hubSourceKey(base)) return false;
+    if (item.deleted) {
+      await _removeHuangguoSeasonLocal(db, parts[1], item.updatedAt);
+    }
+    return true;
+  }
+
   /// 红果 history uses the 红果 address as its source key, so it matches on
   /// any device that has the same 红果 address configured.
   Future<void> _pushHuangguoProgress(
@@ -344,6 +409,8 @@ class HubSyncEngine {
       return true;
     }
     final seriesId = parts[1];
+    final removedAt = await _huangguoSeasonRemovedAt(db, seriesId);
+    if (removedAt != null && item.updatedAt <= removedAt) return true;
     final mediaId = 'huangguo:$seriesId';
     final number = index + 1;
     // The TV does not send 红果's video id, so an episode is its number here.
@@ -499,7 +566,8 @@ class HubSyncEngine {
         'favorites',
         {
           'media_id': mediaId,
-          'created_at': (payload['added_at'] as num?)?.toInt() ?? item.updatedAt,
+          'created_at':
+              (payload['added_at'] as num?)?.toInt() ?? item.updatedAt,
         },
         conflictAlgorithm: ConflictAlgorithm.replace);
     await LocalMediaRepository.removeDuplicateFavorites(db);
@@ -525,13 +593,13 @@ class HubSyncEngine {
       if (base == null || seriesId == null || seriesId.isEmpty) return;
       final sourceKey = hubSourceKey(base);
       final updatedAt = DateTime.now().millisecondsSinceEpoch;
-      final title = rows.isEmpty ? media.title : rows.single['title'] ?? media.title;
+      final title =
+          rows.isEmpty ? media.title : rows.single['title'] ?? media.title;
       final poster = rows.isEmpty
           ? media.posterUrl
           : rows.single['poster_url'] ?? media.posterUrl;
-      final category = rows.isEmpty
-          ? '短剧'
-          : (rows.single['category'] as String? ?? '短剧');
+      final category =
+          rows.isEmpty ? '短剧' : (rows.single['category'] as String? ?? '短剧');
       final key = hubMediaKey(sourceKey: sourceKey, vodId: seriesId);
       await enqueue(
           db,
@@ -1311,8 +1379,14 @@ class HubSyncEngine {
       }
       final parts = (row['record_key'] as String).split(':');
       if (parts.length != 2 && parts.length != 4) continue;
-      if (parts.length == 4 && parts[0] == huangguoKey) {
-        safe.add(row);
+      // 红果 episode progress (4 segments) and canonical season tombstones
+      // (2 segments, deleted history only) are sent without a local source row.
+      // Any other 2-segment 红果 row is not allowed through.
+      if (parts[0] == huangguoKey) {
+        final isSeasonTombstone = parts.length == 2 &&
+            row['entity'] == 'history' &&
+            row['deleted'] == 1;
+        if (parts.length == 4 || isSeasonTombstone) safe.add(row);
         continue;
       }
       final key = parts.take(2).join(':');
@@ -1600,6 +1674,10 @@ class HubSyncEngine {
     final episodeIndex = parts.length == 4 ? int.tryParse(parts[3]) : null;
     if (item.entity == 'progress' &&
         await _applyHuangguoProgress(db, item, parts)) {
+      return;
+    }
+    if (item.entity == 'history' &&
+        await _applyHuangguoSeasonHistory(db, item, parts)) {
       return;
     }
     if (item.entity == 'favorite' &&

@@ -12,6 +12,8 @@ class _FakeMediaRepository implements MediaRepository {
 
   List<MediaItem> _items;
   MediaItem? removed;
+  List<WatchProgress> history = const [];
+  final removedEpisodes = <String>[];
 
   @override
   Future<List<MediaItem>> featured() async => const [];
@@ -20,7 +22,8 @@ class _FakeMediaRepository implements MediaRepository {
   Future<List<MediaItem>> search(String query) async => const [];
 
   @override
-  Future<MediaItem?> getById(String id) async => null;
+  Future<MediaItem?> getById(String id) async =>
+      _items.where((item) => item.id == id).firstOrNull;
 
   @override
   Future<List<MediaItem>> favorites() async => _items;
@@ -38,7 +41,7 @@ class _FakeMediaRepository implements MediaRepository {
 
   @override
   Future<List<WatchProgress>> watchHistory({bool includeAdult = true}) async =>
-      const [];
+      history;
 
   @override
   Future<void> saveProgress(
@@ -54,6 +57,11 @@ class _FakeMediaRepository implements MediaRepository {
 
   @override
   Future<void> removeHistory(String mediaId) async {}
+
+  @override
+  Future<void> removeProgress(String mediaId, String episodeId) async {
+    removedEpisodes.add('$mediaId:$episodeId');
+  }
 
   @override
   Future<void> clearHistory() async {}
@@ -147,7 +155,60 @@ MediaItem _media(String id, String title) {
   );
 }
 
+WatchProgress _episode(
+    String mediaId, String episodeId, String label, DateTime updatedAt) {
+  return WatchProgress(
+    mediaId: mediaId,
+    episodeId: episodeId,
+    episodeLabel: label,
+    position: const Duration(minutes: 5),
+    duration: const Duration(minutes: 40),
+    updatedAt: updatedAt,
+  );
+}
+
 void main() {
+  testWidgets('shows one 红果 history entry per season, its newest episode',
+      (tester) async {
+    final repository = _FakeMediaRepository([
+      _media('huangguo:s1', '红果剧'),
+      _media('huangguo:s2', '红果剧'),
+    ]);
+    final counted =
+        _episode('huangguo:s1', 'e3', '第1季 第 3 集', DateTime(2026, 1, 2));
+    repository.history = [
+      _episode('huangguo:s2', 'e4', '第2季 第 1 集', DateTime(2026, 1, 3)),
+      WatchProgress(
+        mediaId: counted.mediaId,
+        episodeId: counted.episodeId,
+        episodeLabel: counted.episodeLabel,
+        episodeNumber: 3,
+        episodeCount: 10,
+        position: counted.position,
+        duration: counted.duration,
+        updatedAt: counted.updatedAt,
+      ),
+      _episode('huangguo:s1', 'e1', '第1季 第 1 集', DateTime(2026, 1, 1)),
+    ];
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: LibraryScreen(
+          repository: repository,
+          mode: LibraryContentMode.history,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Two seasons, one card each. Season 1 shows its newest episode (3), and
+    // its older episode 1 is not listed separately.
+    expect(find.text('红果剧'), findsNWidgets(2));
+    expect(find.text('第2季 第 1 集'), findsOneWidget);
+    expect(find.text('第1季 · 共 10 集 · 当前第 3 集'), findsOneWidget);
+    expect(find.text('第1季 第 1 集'), findsNothing);
+  });
+
   testWidgets('removes a favorite directly from the collection grid',
       (tester) async {
     final repository = _FakeMediaRepository([

@@ -51,6 +51,9 @@ class _FakeMediaRepository implements MediaRepository {
   Future<void> removeHistory(String mediaId) async {}
 
   @override
+  Future<void> removeProgress(String mediaId, String episodeId) async {}
+
+  @override
   Future<void> clearHistory() async {}
 
   @override

@@ -18,6 +18,7 @@ class LibraryScreen extends StatefulWidget {
     this.includeAdultHistory = true,
     this.onMediaTap,
     this.onFavoriteRemoved,
+    this.onHuangguoSeasonRemoved,
     this.onSourceChanged,
   });
 
@@ -28,6 +29,9 @@ class LibraryScreen extends StatefulWidget {
 
   /// Called after a favorite is removed locally, so the Hub can be told too.
   final void Function(MediaItem media)? onFavoriteRemoved;
+
+  /// Deletes one 红果 season's history locally and tombstones it on the Hub.
+  final Future<void> Function(String seriesId)? onHuangguoSeasonRemoved;
   final Stream<void>?
       onSourceChanged; // Stream to trigger refresh when source changes
 
@@ -91,12 +95,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
         includeAdult: widget.includeAdultHistory,
       );
       // Each episode keeps its own resume position locally. The history view
-      // presents only the most recently watched episode for each title.
-      final progressByMediaId = <String, WatchProgress>{};
+      // presents only the most recently watched record for each title. A 红果
+      // season is its own title, so each season shows its latest episode.
+      final progressByKey = <String, WatchProgress>{};
       for (final entry in savedProgress) {
-        progressByMediaId.putIfAbsent(entry.mediaId, () => entry);
+        progressByKey.putIfAbsent(_historyKey(entry), () => entry);
       }
-      final progress = progressByMediaId.values.toList(growable: false);
+      final progress = progressByKey.values.toList(growable: false);
       final media = <String, MediaItem>{};
       for (final item in await Future.wait(
         progress.map((entry) => widget.repository.getById(entry.mediaId)),
@@ -130,14 +135,39 @@ class _LibraryScreenState extends State<LibraryScreen> {
     }
   }
 
-  Future<void> _removeHistory(String mediaId) async {
-    await widget.repository.removeHistory(mediaId);
+  /// 红果 records are kept per episode locally; the history view shows one per season.
+  static bool _isSeriesRecord(WatchProgress progress) =>
+      progress.mediaId.startsWith('huangguo:') && progress.episodeId != null;
+
+  /// One history entry per season (its mediaId), the newest episode first.
+  static String _historyKey(WatchProgress progress) => progress.mediaId;
+
+  Future<void> _removeHistory(_HistoryEntry entry) async {
+    final progress = entry.progress;
+    final removeSeason = widget.onHuangguoSeasonRemoved;
+    if (_isSeriesRecord(progress) && removeSeason != null) {
+      // The season's local rows are removed first; a failed Hub push stays in
+      // the outbox and is retried later.
+      try {
+        await removeSeason(progress.mediaId.substring('huangguo:'.length));
+      } on Object {
+        // Local removal already happened; the queued tombstone retries later.
+      }
+    } else if (_isSeriesRecord(progress)) {
+      await widget.repository.removeProgress(
+        progress.mediaId,
+        progress.episodeId!,
+      );
+    } else {
+      await widget.repository.removeHistory(progress.mediaId);
+    }
     await _load();
   }
 
-  Future<void> _toggleHistoryHidden(String mediaId) async {
+  Future<void> _toggleHistoryHidden(_HistoryEntry target) async {
     try {
-      final entry = _history.firstWhere((e) => e.media.id == mediaId);
+      final entry = _history.firstWhere(
+          (e) => _historyKey(e.progress) == _historyKey(target.progress));
       final updatedProgress = entry.progress.copyWith(
         isHidden: !entry.progress.isHidden,
       );
@@ -365,8 +395,8 @@ class _HistoryList extends StatelessWidget {
 
   final List<_HistoryEntry> entries;
   final Future<void> Function(MediaItem)? onTap;
-  final ValueChanged<String> onDelete;
-  final ValueChanged<String>? onToggleHidden;
+  final ValueChanged<_HistoryEntry> onDelete;
+  final ValueChanged<_HistoryEntry>? onToggleHidden;
 
   @override
   Widget build(BuildContext context) {
@@ -382,10 +412,9 @@ class _HistoryList extends StatelessWidget {
         return _HistoryTile(
           entry: entry,
           onTap: onTap == null ? null : () => onTap!(entry.media),
-          onDelete: () => onDelete(entry.media.id),
-          onToggleHidden: onToggleHidden == null
-              ? null
-              : () => onToggleHidden!(entry.media.id),
+          onDelete: () => onDelete(entry),
+          onToggleHidden:
+              onToggleHidden == null ? null : () => onToggleHidden!(entry),
         );
       },
     );
@@ -646,8 +675,15 @@ class _HistoryTileState extends State<_HistoryTile> {
     if (progress.episodeId == null) return '电影';
     final number = progress.episodeNumber;
     final count = progress.episodeCount;
-    if (number != null && count != null) return '共 $count 集 · 当前第 $number 集';
-    if (number != null) return '当前第 $number 集';
+    // A season tag such as "第2季" leads the summary, so seasons stay apart.
+    final season = RegExp(r'^(第\S+季)')
+        .firstMatch(progress.episodeLabel?.trim() ?? '')
+        ?.group(1);
+    final prefix = season == null ? '' : '$season · ';
+    if (number != null && count != null) {
+      return '$prefix共 $count 集 · 当前第 $number 集';
+    }
+    if (number != null) return '$prefix当前第 $number 集';
     if (progress.episodeLabel != null && progress.episodeLabel!.isNotEmpty) {
       return progress.episodeLabel!;
     }

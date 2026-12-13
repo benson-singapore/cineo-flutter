@@ -15,6 +15,9 @@ abstract class MediaRepository {
   Future<void> mergeMediaHistory(MediaItem current);
   Future<MediaItem?> loadDetails(MediaItem item);
   Future<void> removeHistory(String mediaId);
+
+  /// Removes one episode record of [mediaId], keeping its other records.
+  Future<void> removeProgress(String mediaId, String episodeId);
   Future<void> clearHistory();
   Future<List<String>> searchHistory();
   Future<void> addSearchHistory(String query);
