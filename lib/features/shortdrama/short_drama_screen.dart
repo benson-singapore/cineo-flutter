@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../../core/models/media.dart';
@@ -309,8 +311,9 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
   }
 
   /// Newest record of an episode. Records from the TV only know its number.
-  WatchProgress? _savedFor(HuangguoEpisode episode) {
-    for (final entry in _history) {
+  static WatchProgress? _savedIn(
+      List<WatchProgress> history, HuangguoEpisode episode) {
+    for (final entry in history) {
       if (entry.episodeNumber == episode.index ||
           entry.episodeId == episode.videoId) {
         return entry;
@@ -318,6 +321,9 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
     }
     return null;
   }
+
+  WatchProgress? _savedFor(HuangguoEpisode episode) =>
+      _savedIn(_history, episode);
 
   /// The episode to continue: the last watched one, or the next when finished.
   HuangguoEpisode? get _continueEpisode {
@@ -349,6 +355,7 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
       final seasonsFuture = widget.client
           .seasons(widget.video.id)
           .catchError((_) => const <HuangguoSeason>[]);
+      _seasonList = seasonsFuture;
       _seasonsApplied = _applySeasons(seasonsFuture);
       final historyFuture = _loadHistory();
       final results = await Future.wait<Object>([episodesFuture, introFuture]);
@@ -373,31 +380,33 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
   }
 
   Future<void> _seasonsApplied = Future.value();
+  Future<List<HuangguoSeason>> _seasonList = Future.value(const []);
 
-  /// Shows the season switch when the list arrives. Switches to the first season that is
-  /// out, unless the user has already picked one.
+  /// Shows the season switch when the list arrives. The opened season stays selected; only
+  /// when it is not in the list, switches to the first season that is out.
   Future<void> _applySeasons(Future<List<HuangguoSeason>> seasonsFuture) async {
     final seasons = await seasonsFuture;
     if (!mounted) return;
     setState(() => _seasons = seasons);
     if (_seriesId != widget.video.id) return;
+    if (seasons.any((season) => season.seriesId == _seriesId)) return;
     final first = seasons.where((season) => !season.upcoming).firstOrNull;
-    if (first != null && first.seriesId != _seriesId) {
-      await _selectSeason(first);
+    if (first != null) {
+      await _selectSeason(first.seriesId);
     }
   }
 
   /// Switches the season: shows its episodes and its own history.
-  Future<void> _selectSeason(HuangguoSeason season) async {
-    if (season.seriesId == _seriesId) return;
+  Future<void> _selectSeason(String seriesId) async {
+    if (seriesId == _seriesId) return;
     setState(() {
-      _seriesId = season.seriesId;
+      _seriesId = seriesId;
       _episodes = null;
     });
     try {
       await _loadHistory();
-      final episodes = await widget.client.episodes(season.seriesId);
-      if (!mounted || _seriesId != season.seriesId) return;
+      final episodes = await widget.client.episodes(seriesId);
+      if (!mounted || _seriesId != seriesId) return;
       setState(() => _episodes = episodes);
     } catch (error) {
       if (mounted) {
@@ -427,7 +436,7 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
               backgroundColor: const Color(0xFF1C1C1E),
               onSelected: season.upcoming || _resolving
                   ? null
-                  : (_) => _selectSeason(season),
+                  : (_) => _selectSeason(season.seriesId),
             );
           },
         ),
@@ -495,34 +504,17 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
     );
   }
 
-  Future<void> _play(HuangguoEpisode episode) async {
-    final seriesId = _seriesId;
-    setState(() => _resolving = true);
-    try {
-      final option = await _resolveOption(
-        _optionFor(episode, ''),
-        seriesId,
-      );
-      if (!mounted) return;
-      final episodes = _episodes ?? const <HuangguoEpisode>[];
-      final playlist = [
-        for (final item in episodes) _optionFor(item, ''),
-      ];
-      await _loadHistory();
-      // Resume from the saved position of this episode, like other sources.
-      final saved = _savedFor(episode);
-      final resumeAt =
-          saved == null || saved.isComplete ? Duration.zero : saved.position;
-      final positions = <String, Duration>{
-        for (final item in episodes)
-          if (_savedFor(item) case final entry? when !entry.isComplete)
-            item.videoId: entry.position,
-      };
-      final numbers = <String, int>{
-        for (final item in episodes) item.videoId: item.index,
-      };
-      if (!mounted) return;
-      final media = MediaItem(
+  /// Player data of one season, built from its episodes and its own history.
+  PlayerSeasonContent _contentFor(
+    String seriesId,
+    List<HuangguoEpisode> episodes,
+    List<WatchProgress> history,
+  ) {
+    final numbers = <String, int>{
+      for (final item in episodes) item.videoId: item.index,
+    };
+    return PlayerSeasonContent(
+      media: MediaItem(
         id: 'huangguo:$seriesId',
         sourceId: 'huangguo',
         remoteId: seriesId,
@@ -536,23 +528,95 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
         genres: const [],
         rating: 0,
         duration: Duration.zero,
-        playbackOptions: playlist,
+        playbackOptions: [
+          for (final item in episodes) _optionFor(item, ''),
+        ],
+      ),
+      resolveOption: _resolverFor(seriesId),
+      qualityControl: _qualityControlFor(seriesId),
+      episodeNumberFor: (option) => numbers[option.id],
+      initialPositions: {
+        for (final item in episodes)
+          if (_savedIn(history, item) case final entry? when !entry.isComplete)
+            item.videoId: entry.position,
+      },
+    );
+  }
+
+  PlayerSeasons _playerSeasons(String seriesId, ValueChanged<String> onPlayed) {
+    final client = widget.client;
+    final repository = widget.repository;
+    return PlayerSeasons(
+      onPlayed: onPlayed,
+      currentId: seriesId,
+      currentLabel: _seasonList.then((seasons) => seasons.length > 1
+          ? seasons
+                  .where((season) => season.seriesId == seriesId)
+                  .firstOrNull
+                  ?.displayName ??
+              '选季'
+          : null),
+      list: () async => [
+        for (final season in await client.seasons(seriesId))
+          PlayerSeason(
+            id: season.seriesId,
+            label: season.displayName,
+            upcoming: season.upcoming,
+          ),
+      ],
+      load: (id) async {
+        final episodes = await client.episodes(id);
+        final all = await repository?.watchHistory() ?? const [];
+        return _contentFor(
+          id,
+          episodes,
+          all.where((entry) => entry.mediaId == 'huangguo:$id').toList(),
+        );
+      },
+    );
+  }
+
+  Future<void> _play(HuangguoEpisode episode) async {
+    final seriesId = _seriesId;
+    setState(() => _resolving = true);
+    try {
+      final option = await _resolveOption(
+        _optionFor(episode, ''),
+        seriesId,
       );
+      if (!mounted) return;
+      final episodes = _episodes ?? const <HuangguoEpisode>[];
+      await _loadHistory();
+      // Resume from the saved position of this episode, like other sources.
+      final saved = _savedFor(episode);
+      final resumeAt =
+          saved == null || saved.isComplete ? Duration.zero : saved.position;
+      final content = _contentFor(seriesId, episodes, _history);
+      if (!mounted) return;
+      // The player may move to another season; this page follows it afterwards.
+      var playedSeriesId = seriesId;
       await Navigator.of(context).push(MaterialPageRoute<void>(
         builder: (_) => PlayerScreen(
-          media: media,
+          media: content.media,
           option: option,
           initialPosition: resumeAt,
-          initialPositions: positions,
-          episodeNumberFor: (option) => numbers[option.id],
+          initialPositions: content.initialPositions,
+          episodeNumberFor: content.episodeNumberFor,
           onProgressChanged: widget.onProgressChanged ?? (_, __) async {},
           onProgressFlush: widget.onProgressFlush,
           episodeId: option.id,
-          resolveOption: _resolverFor(seriesId),
-          qualityControl: _qualityControlFor(seriesId),
+          resolveOption: content.resolveOption,
+          qualityControl: content.qualityControl,
+          seasons: _playerSeasons(seriesId, (id) => playedSeriesId = id),
         ),
       ));
-      if (mounted) await _loadHistory();
+      if (!mounted) return;
+      if (playedSeriesId == seriesId) {
+        await _loadHistory();
+      } else {
+        // Not awaited, so a caller can leave its stale episode list at once.
+        unawaited(_selectSeason(playedSeriesId));
+      }
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context)
@@ -564,13 +628,20 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
   }
 
   void _openAllEpisodes(List<HuangguoEpisode> episodes) {
+    final seriesId = _seriesId;
     Navigator.of(context).push(MaterialPageRoute<void>(
-      builder: (_) => _AllEpisodesScreen(
+      builder: (pageContext) => _AllEpisodesScreen(
         title: widget.video.title,
         cover: widget.video.cover,
         episodes: episodes,
         labelOf: _episodeLabel,
-        onPlay: (episode) => _play(episode),
+        onPlay: (episode) async {
+          await _play(episode);
+          // This list belongs to the old season, so return to the detail page.
+          if (pageContext.mounted && _seriesId != seriesId) {
+            Navigator.of(pageContext).pop();
+          }
+        },
       ),
     ));
   }

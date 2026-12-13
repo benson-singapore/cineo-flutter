@@ -195,6 +195,59 @@ class PlaybackQualityControl {
   final void Function(String? name) choose;
 }
 
+/// One season listed by the episode panel's season picker.
+class PlayerSeason {
+  const PlayerSeason({
+    required this.id,
+    required this.label,
+    this.upcoming = false,
+  });
+
+  final String id;
+  final String label;
+  final bool upcoming;
+}
+
+/// What the player needs to play one season. These travel together so that
+/// each season's progress is saved and resumed under its own media.
+class PlayerSeasonContent {
+  const PlayerSeasonContent({
+    required this.media,
+    required this.resolveOption,
+    required this.episodeNumberFor,
+    required this.initialPositions,
+    this.qualityControl,
+  });
+
+  final MediaItem media;
+  final Future<PlaybackOption> Function(PlaybackOption option) resolveOption;
+  final int? Function(PlaybackOption option) episodeNumberFor;
+  final Map<String, Duration> initialPositions;
+  final PlaybackQualityControl? qualityControl;
+}
+
+/// Season switching for the episode panel, supplied by sources that have it.
+class PlayerSeasons {
+  const PlayerSeasons({
+    required this.currentId,
+    required this.currentLabel,
+    required this.list,
+    required this.load,
+    this.onPlayed,
+  });
+
+  /// Called when playback moves to another season.
+  final ValueChanged<String>? onPlayed;
+
+  /// The season of [PlayerScreen.media].
+  final String currentId;
+
+  /// Name of the current season; null when there is nothing to switch to.
+  final Future<String?> currentLabel;
+  final Future<List<PlayerSeason>> Function() list;
+  final Future<PlayerSeasonContent> Function(String seasonId) load;
+}
+
 class PlayerScreen extends StatefulWidget {
   const PlayerScreen({
     super.key,
@@ -220,6 +273,7 @@ class PlayerScreen extends StatefulWidget {
     this.onLocalPlaybackError,
     this.localOnly = false,
     this.qualityControl,
+    this.seasons,
   });
 
   final MediaItem media;
@@ -279,6 +333,9 @@ class PlayerScreen extends StatefulWidget {
   /// Optional resolution picker, for sources that offer several renditions per episode.
   final PlaybackQualityControl? qualityControl;
 
+  /// Lets the episode panel browse and play other seasons.
+  final PlayerSeasons? seasons;
+
   @override
   State<PlayerScreen> createState() => _PlayerScreenState();
 }
@@ -290,6 +347,10 @@ class _PlayerScreenState extends State<PlayerScreen>
   VideoPlayerController? _controller;
   PlaybackOption? _activeOption;
   late MediaItem _media = widget.media;
+  late String? _seasonId = widget.seasons?.currentId;
+  String? _seasonLabel;
+  // Set once playback has moved to another season.
+  PlayerSeasonContent? _seasonContent;
   Timer? _saveTimer;
   Timer? _controlsHideTimer;
   String? _error;
@@ -357,6 +418,11 @@ class _PlayerScreenState extends State<PlayerScreen>
       onModeChanged: _handlePictureInPictureModeChanged,
     ));
     _setupAutoRotate();
+    widget.seasons?.currentLabel.then((label) {
+      if (mounted && _seasonContent == null) {
+        setState(() => _seasonLabel = label);
+      }
+    });
     _loadOption(widget.option, initial: true);
   }
 
@@ -395,7 +461,20 @@ class _PlayerScreenState extends State<PlayerScreen>
     Future.delayed(const Duration(milliseconds: 500), _checkOrientationChange);
   }
 
+  // Both follow the season being played, so a resolution pick stays with it.
+  Future<PlaybackOption> Function(PlaybackOption)? get _resolver =>
+      _seasonContent?.resolveOption ?? widget.resolveOption;
+
+  PlaybackQualityControl? get _qualityControl => _seasonContent == null
+      ? widget.qualityControl
+      : _seasonContent!.qualityControl;
+
   Duration _positionFor(PlaybackOption option, {required bool initial}) {
+    final season = _seasonContent;
+    if (season != null) {
+      return season.initialPositions[option.id] ?? Duration.zero;
+    }
+
     final mapped = widget.initialPositions[option.id];
     if (mapped != null) return mapped;
 
@@ -823,22 +902,25 @@ class _PlayerScreenState extends State<PlayerScreen>
         !controller.value.isInitialized) {
       return;
     }
+    final media = _media;
+    final episodeNumberFor =
+        _seasonContent?.episodeNumberFor ?? widget.episodeNumberFor;
     final progress = WatchProgress(
-      mediaId: _media.id,
+      mediaId: media.id,
       episodeId: option.id,
       episodeLabel: episodeDisplayLabel(option),
       lineName: option.quality.trim().isEmpty ? null : option.quality,
-      episodeNumber: widget.episodeNumberFor?.call(option) ??
-          (_media.kind == MediaKind.series
-              ? sourceEpisodeNumber(_media, option)
+      episodeNumber: episodeNumberFor?.call(option) ??
+          (media.kind == MediaKind.series
+              ? sourceEpisodeNumber(media, option)
               : _currentEpisodeIndex + 1),
       episodeCount: _episodes.length,
       position: controller.value.position,
       duration: controller.value.duration,
       updatedAt: DateTime.now(),
     );
-    await widget.onProgressChanged(_media, progress);
-    if (flush) await widget.onProgressFlush?.call(_media, progress);
+    await widget.onProgressChanged(media, progress);
+    if (flush) await widget.onProgressFlush?.call(media, progress);
   }
 
   void _toggleControls() {
@@ -966,7 +1048,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// Loads the rendition list and the one in use for [option]; the list is shown only for this episode.
   Future<void> _refreshQualityNames(PlaybackOption option) async {
-    final control = widget.qualityControl;
+    final control = _qualityControl;
     if (control == null) return;
     PlaybackQualityOptions? loaded;
     try {
@@ -985,9 +1067,9 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// Switches the resolution for the series from the current episode on, keeping the playback position.
   Future<void> _selectQuality(String name) async {
-    final control = widget.qualityControl;
+    final control = _qualityControl;
     final option = _activeOption;
-    final resolver = widget.resolveOption;
+    final resolver = _resolver;
     if (control == null || option == null || resolver == null) return;
     // The choice shown in the menu, not the rendition that last failed, decides a no-op.
     if (name == (_qualityChoice ?? _activeQualityName)) return;
@@ -1042,7 +1124,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (option == null) return;
     final position = _errorPosition ?? Duration.zero;
     var target = option;
-    final resolver = widget.resolveOption;
+    final resolver = _resolver;
     if (resolver != null) {
       try {
         target = await resolver(option);
@@ -1066,11 +1148,16 @@ class _PlayerScreenState extends State<PlayerScreen>
     await _selectEpisode(_episodes[index]);
   }
 
-  Future<void> _selectEpisode(PlaybackOption option) async {
-    if (option.id == _activeOption?.id) return;
+  /// [season] and [content] are passed when the episode is in another season.
+  Future<void> _selectEpisode(
+    PlaybackOption option, {
+    PlayerSeason? season,
+    PlayerSeasonContent? content,
+  }) async {
+    if (content == null && option.id == _activeOption?.id) return;
     _showControls();
     var target = option;
-    final resolver = widget.resolveOption;
+    final resolver = content?.resolveOption ?? _resolver;
     if (resolver != null) {
       try {
         target = await resolver(option);
@@ -1080,7 +1167,24 @@ class _PlayerScreenState extends State<PlayerScreen>
       }
     }
     if (!mounted) return;
-    await _loadOption(target);
+    if (season != null && content != null) {
+      // Save under the old season before anything switches to the new one.
+      await _save();
+      if (!mounted) return;
+      setState(() {
+        _media = content.media;
+        _seasonContent = content;
+        _seasonId = season.id;
+        _seasonLabel = season.label;
+        _qualityNames = const [];
+        _activeQualityName = null;
+        _qualityChoice = null;
+      });
+      widget.seasons?.onPlayed?.call(season.id);
+      await _loadOption(target, savePrevious: false);
+    } else {
+      await _loadOption(target);
+    }
     _updatePictureInPictureControls();
   }
 
@@ -1094,9 +1198,14 @@ class _PlayerScreenState extends State<PlayerScreen>
       builder: (sheetContext) => _EpisodeBottomSheet(
         episodes: _episodes,
         activeOptionId: activeOptionId,
-        onSelected: (option) {
+        seasons: widget.seasons,
+        seasonId: _seasonId,
+        seasonLabel: _seasonLabel,
+        onSelected: (option, season, content) {
           Navigator.of(sheetContext).pop();
-          unawaited(_selectEpisode(option));
+          unawaited(
+            _selectEpisode(option, season: season, content: content),
+          );
         },
       ),
     );
@@ -1578,7 +1687,8 @@ class _PlayerScreenState extends State<PlayerScreen>
                       canGoPrevious: isReady && _currentEpisodeIndex > 0,
                       canGoNext: isReady &&
                           _currentEpisodeIndex < _episodes.length - 1,
-                      hasEpisodes: isReady && _episodes.length > 1,
+                      hasEpisodes: isReady &&
+                          (_episodes.length > 1 || _seasonLabel != null),
                       pictureInPictureAvailable: isReady,
                       onClose: _closePlayer,
                       onPlayPause: _togglePlayPause,
@@ -1843,11 +1953,22 @@ class _EpisodeBottomSheet extends StatefulWidget {
     required this.episodes,
     required this.activeOptionId,
     required this.onSelected,
+    this.seasons,
+    this.seasonId,
+    this.seasonLabel,
   });
 
+  /// Episodes of the season that is playing.
   final List<PlaybackOption> episodes;
   final String activeOptionId;
-  final ValueChanged<PlaybackOption> onSelected;
+  final PlayerSeasons? seasons;
+  final String? seasonId;
+  final String? seasonLabel;
+  final void Function(
+    PlaybackOption option,
+    PlayerSeason? season,
+    PlayerSeasonContent? content,
+  ) onSelected;
 
   @override
   State<_EpisodeBottomSheet> createState() => _EpisodeBottomSheetState();
@@ -2114,6 +2235,54 @@ class _EpisodeBottomSheetState extends State<_EpisodeBottomSheet> {
   static const _itemSpacing = 8.0;
   late final ScrollController _scrollController;
   bool _showCurrentEpisodeShortcut = false;
+  // Another season being browsed; null while showing the one that is playing.
+  PlayerSeason? _season;
+  PlayerSeasonContent? _content;
+  String? _seasonError;
+  int _seasonRequest = 0;
+
+  Future<void> _pickSeason() async {
+    final seasons = widget.seasons!;
+    final picked = await showModalBottomSheet<PlayerSeason>(
+      context: context,
+      showDragHandle: true,
+      backgroundColor: CineoColors.surface,
+      builder: (_) => _SeasonSheet(
+        load: seasons.list,
+        activeId: _season?.id ?? widget.seasonId,
+      ),
+    );
+    if (picked == null || !mounted) return;
+    if (picked.id == widget.seasonId) {
+      _seasonRequest++;
+      setState(() {
+        _season = null;
+        _content = null;
+        _seasonError = null;
+      });
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToCurrent());
+      return;
+    }
+    if (picked.id == _season?.id && _seasonError == null) return;
+    final request = ++_seasonRequest;
+    setState(() {
+      _season = picked;
+      _content = null;
+      _seasonError = null;
+      _showCurrentEpisodeShortcut = false;
+    });
+    try {
+      final content = await seasons.load(picked.id);
+      if (!mounted || request != _seasonRequest) return;
+      setState(() => _content = content);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_scrollController.hasClients) _scrollController.jumpTo(0);
+      });
+    } catch (error) {
+      if (!mounted || request != _seasonRequest) return;
+      setState(() => _seasonError = error.toString());
+    }
+  }
 
   int get _currentEpisodeIndex =>
       playbackEpisodeIndex(widget.episodes, widget.activeOptionId);
@@ -2126,7 +2295,8 @@ class _EpisodeBottomSheetState extends State<_EpisodeBottomSheet> {
   }
 
   void _onScroll() {
-    final isAwayFromCurrent = _scrollController.hasClients &&
+    final isAwayFromCurrent = _season == null &&
+        _scrollController.hasClients &&
         (_scrollController.offset -
                     _currentEpisodeIndex * (_itemExtent + _itemSpacing))
                 .abs() >
@@ -2163,8 +2333,12 @@ class _EpisodeBottomSheetState extends State<_EpisodeBottomSheet> {
   @override
   Widget build(BuildContext context) {
     final height = math.min(MediaQuery.sizeOf(context).height * .72, 620.0);
-    final currentLabel =
-        episodeDisplayLabel(widget.episodes[_currentEpisodeIndex]);
+    final playingLabel = [
+      if (widget.seasonLabel != null) widget.seasonLabel!,
+      episodeDisplayLabel(widget.episodes[_currentEpisodeIndex]),
+    ].join(' ');
+    final episodes =
+        _season == null ? widget.episodes : _content?.media.playbackOptions;
     return SizedBox(
       height: height,
       child: Material(
@@ -2208,7 +2382,10 @@ class _EpisodeBottomSheetState extends State<_EpisodeBottomSheet> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                '${widget.episodes.length} 集 · 正在播放 $currentLabel',
+                                [
+                                  if (episodes != null) '${episodes.length} 集',
+                                  '正在播放 $playingLabel',
+                                ].join(' · '),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
@@ -2219,6 +2396,36 @@ class _EpisodeBottomSheetState extends State<_EpisodeBottomSheet> {
                             ],
                           ),
                         ),
+                        if (widget.seasonLabel != null) ...[
+                          const SizedBox(width: 8),
+                          TextButton(
+                            key: const ValueKey('player-season-button'),
+                            style: TextButton.styleFrom(
+                              backgroundColor: CineoColors.surfaceElevated,
+                              foregroundColor: CineoColors.textPrimary,
+                              padding: const EdgeInsets.only(
+                                left: 12,
+                                right: 6,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                            ),
+                            onPressed: _pickSeason,
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  _season?.label ?? widget.seasonLabel!,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const Icon(Icons.arrow_drop_down_rounded),
+                              ],
+                            ),
+                          ),
+                        ],
                         IconButton(
                           tooltip: '关闭选集',
                           onPressed: () => Navigator.of(context).pop(),
@@ -2229,83 +2436,112 @@ class _EpisodeBottomSheetState extends State<_EpisodeBottomSheet> {
                   ),
                   const Divider(height: 1, color: CineoColors.divider),
                   Expanded(
-                    child: ListView.separated(
-                      controller: _scrollController,
-                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
-                      itemCount: widget.episodes.length,
-                      separatorBuilder: (_, __) =>
-                          const SizedBox(height: _itemSpacing),
-                      itemBuilder: (context, index) {
-                        final episode = widget.episodes[index];
-                        final selected = episode.id == widget.activeOptionId;
-                        return SizedBox(
-                          height: _itemExtent,
-                          child: Material(
-                            color: selected
-                                ? CineoColors.primaryContainer
-                                : CineoColors.surfaceElevated,
-                            borderRadius: BorderRadius.circular(10),
-                            child: InkWell(
-                              borderRadius: BorderRadius.circular(10),
-                              onTap: () => widget.onSelected(episode),
-                              child: Padding(
-                                padding:
-                                    const EdgeInsets.symmetric(horizontal: 14),
-                                child: Row(
-                                  children: [
-                                    Container(
-                                      width: 28,
-                                      height: 28,
-                                      alignment: Alignment.center,
-                                      decoration: BoxDecoration(
-                                        color: selected
-                                            ? CineoColors.primary
-                                            : CineoColors.surfaceOverlay,
-                                        shape: BoxShape.circle,
-                                      ),
-                                      child: Icon(
-                                        selected
-                                            ? Icons.play_arrow_rounded
-                                            : Icons.movie_outlined,
-                                        size: 17,
-                                        color: selected
-                                            ? const Color(0xff251300)
-                                            : CineoColors.textSecondary,
+                    child: episodes == null || episodes.isEmpty
+                        ? Center(
+                            child: _seasonError != null
+                                ? Padding(
+                                    padding: const EdgeInsets.all(24),
+                                    child: Text(
+                                      _seasonError!,
+                                      textAlign: TextAlign.center,
+                                      style: const TextStyle(
+                                        color: CineoColors.textSecondary,
                                       ),
                                     ),
-                                    const SizedBox(width: 12),
-                                    Expanded(
-                                      child: Text(
-                                        episodeDisplayLabel(episode),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
+                                  )
+                                : episodes == null
+                                    ? const CircularProgressIndicator(
+                                        color: CineoColors.primary,
+                                      )
+                                    : const Text(
+                                        '暂无可播放的剧集',
                                         style: TextStyle(
-                                          color: selected
-                                              ? CineoColors.primaryLight
-                                              : CineoColors.textPrimary,
-                                          fontWeight: selected
-                                              ? FontWeight.w800
-                                              : FontWeight.w600,
+                                          color: CineoColors.textSecondary,
                                         ),
+                                      ),
+                          )
+                        : ListView.separated(
+                            controller: _scrollController,
+                            padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
+                            itemCount: episodes.length,
+                            separatorBuilder: (_, __) =>
+                                const SizedBox(height: _itemSpacing),
+                            itemBuilder: (context, index) {
+                              final episode = episodes[index];
+                              final selected = _season == null &&
+                                  episode.id == widget.activeOptionId;
+                              return SizedBox(
+                                height: _itemExtent,
+                                child: Material(
+                                  color: selected
+                                      ? CineoColors.primaryContainer
+                                      : CineoColors.surfaceElevated,
+                                  borderRadius: BorderRadius.circular(10),
+                                  child: InkWell(
+                                    borderRadius: BorderRadius.circular(10),
+                                    onTap: () => widget.onSelected(
+                                      episode,
+                                      _season,
+                                      _content,
+                                    ),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 14),
+                                      child: Row(
+                                        children: [
+                                          Container(
+                                            width: 28,
+                                            height: 28,
+                                            alignment: Alignment.center,
+                                            decoration: BoxDecoration(
+                                              color: selected
+                                                  ? CineoColors.primary
+                                                  : CineoColors.surfaceOverlay,
+                                              shape: BoxShape.circle,
+                                            ),
+                                            child: Icon(
+                                              selected
+                                                  ? Icons.play_arrow_rounded
+                                                  : Icons.movie_outlined,
+                                              size: 17,
+                                              color: selected
+                                                  ? const Color(0xff251300)
+                                                  : CineoColors.textSecondary,
+                                            ),
+                                          ),
+                                          const SizedBox(width: 12),
+                                          Expanded(
+                                            child: Text(
+                                              episodeDisplayLabel(episode),
+                                              maxLines: 1,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                color: selected
+                                                    ? CineoColors.primaryLight
+                                                    : CineoColors.textPrimary,
+                                                fontWeight: selected
+                                                    ? FontWeight.w800
+                                                    : FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                          if (selected)
+                                            const Text(
+                                              '播放中',
+                                              style: TextStyle(
+                                                color: CineoColors.primaryLight,
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                            ),
+                                        ],
                                       ),
                                     ),
-                                    if (selected)
-                                      const Text(
-                                        '播放中',
-                                        style: TextStyle(
-                                          color: CineoColors.primaryLight,
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w700,
-                                        ),
-                                      ),
-                                  ],
+                                  ),
                                 ),
-                              ),
-                            ),
+                              );
+                            },
                           ),
-                        );
-                      },
-                    ),
                   ),
                 ],
               ),
@@ -2323,6 +2559,97 @@ class _EpisodeBottomSheetState extends State<_EpisodeBottomSheet> {
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Season picker. The list is loaded each time it opens, so reopening retries.
+class _SeasonSheet extends StatefulWidget {
+  const _SeasonSheet({required this.load, required this.activeId});
+
+  final Future<List<PlayerSeason>> Function() load;
+  final String? activeId;
+
+  @override
+  State<_SeasonSheet> createState() => _SeasonSheetState();
+}
+
+class _SeasonSheetState extends State<_SeasonSheet> {
+  late final Future<List<PlayerSeason>> _seasons = widget.load();
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      top: false,
+      child: FutureBuilder<List<PlayerSeason>>(
+        future: _seasons,
+        builder: (context, snapshot) {
+          if (snapshot.connectionState != ConnectionState.done) {
+            return const SizedBox(
+              height: 160,
+              child: Center(
+                child: CircularProgressIndicator(color: CineoColors.primary),
+              ),
+            );
+          }
+          final seasons = snapshot.data ?? const <PlayerSeason>[];
+          if (snapshot.hasError || seasons.isEmpty) {
+            return SizedBox(
+              height: 160,
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Text(
+                    snapshot.hasError ? '${snapshot.error}' : '没有找到季列表',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: CineoColors.textSecondary),
+                  ),
+                ),
+              ),
+            );
+          }
+          return ListView.separated(
+            shrinkWrap: true,
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+            itemCount: seasons.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 8),
+            itemBuilder: (context, index) {
+              final season = seasons[index];
+              final selected = season.id == widget.activeId;
+              return Material(
+                color: selected
+                    ? CineoColors.primaryContainer
+                    : CineoColors.surfaceElevated,
+                borderRadius: BorderRadius.circular(10),
+                child: ListTile(
+                  enabled: !season.upcoming,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  title: Text(
+                    season.label,
+                    style: TextStyle(
+                      color: season.upcoming
+                          ? CineoColors.textSecondary.withOpacity(.5)
+                          : selected
+                              ? CineoColors.primaryLight
+                              : CineoColors.textPrimary,
+                      fontWeight: selected ? FontWeight.w800 : FontWeight.w600,
+                    ),
+                  ),
+                  trailing: selected
+                      ? const Icon(
+                          Icons.check_rounded,
+                          color: CineoColors.primary,
+                        )
+                      : null,
+                  onTap: () => Navigator.of(context).pop(season),
+                ),
+              );
+            },
+          );
+        },
       ),
     );
   }
