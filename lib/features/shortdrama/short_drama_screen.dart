@@ -673,18 +673,39 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
     final ready = _episodes != null && episodes.isNotEmpty;
     return Scaffold(
       backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.black,
-        title: Text(video.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-      ),
+      // The error state has no cover to hold the back button.
+      appBar: _error != null ? AppBar(backgroundColor: Colors.black) : null,
       body: _error != null
           ? Center(child: Text(_error!))
           : ListView(
               padding: const EdgeInsets.only(bottom: 32),
               children: [
-                AspectRatio(
-                  aspectRatio: 16 / 9,
-                  child: MediaImage(url: video.cover),
+                // Same poster header as the other sources' detail page.
+                Stack(
+                  children: [
+                    AspectRatio(
+                      aspectRatio: 2 / 3,
+                      child: MediaImage(url: video.cover),
+                    ),
+                    Positioned.fill(
+                      child: SafeArea(
+                        bottom: false,
+                        child: Align(
+                          alignment: Alignment.topLeft,
+                          child: Padding(
+                            padding: const EdgeInsets.only(left: 12, top: 4),
+                            child: IconButton(
+                              tooltip: '返回',
+                              color: Colors.white,
+                              onPressed: () => Navigator.of(context).maybePop(),
+                              icon:
+                                  const Icon(Icons.arrow_back_ios_new_rounded),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
