@@ -299,9 +299,31 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
   List<HuangguoSeason> _seasons = const [];
   // The series id of the selected season, used for episodes, play and history.
   late String _seriesId = widget.video.id;
+  // The horizontal episode strip moves to the last watched episode; cards are a fixed step apart.
+  final _episodeStrip = ScrollController();
+  static const _stripStep = 162.0; // card width 150 + 12 gap
+  int? _stripScrolledTo;
 
   // Each season is its own media, so its progress and resume point stay apart.
   String get _mediaId => 'huangguo:$_seriesId';
+
+  @override
+  void dispose() {
+    _episodeStrip.dispose();
+    super.dispose();
+  }
+
+  /// Moves the strip to [watchedAt] once per target, after this frame has laid the cards out.
+  void _scheduleStripJump(int watchedAt) {
+    if (watchedAt == _stripScrolledTo) return;
+    _stripScrolledTo = watchedAt;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_episodeStrip.hasClients) return;
+      _episodeStrip.jumpTo((watchedAt * _stripStep)
+          .clamp(0.0, _episodeStrip.position.maxScrollExtent)
+          .toDouble());
+    });
+  }
 
   Future<void> _loadHistory() async {
     final all = await widget.repository?.watchHistory() ?? const [];
@@ -324,6 +346,14 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
 
   WatchProgress? _savedFor(HuangguoEpisode episode) =>
       _savedIn(_history, episode);
+
+  /// Position in [episodes] of the last watched episode of this season, or -1 when none.
+  int _lastWatchedIndex(List<HuangguoEpisode> episodes) {
+    if (_history.isEmpty) return -1;
+    final last = _history.first;
+    return episodes.indexWhere((episode) =>
+        episode.index == last.episodeNumber || episode.videoId == last.episodeId);
+  }
 
   /// The episode to continue: the last watched one, or the next when finished.
   HuangguoEpisode? get _continueEpisode {
@@ -402,6 +432,7 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
     setState(() {
       _seriesId = seriesId;
       _episodes = null;
+      _stripScrolledTo = null;
     });
     try {
       await _loadHistory();
@@ -671,6 +702,8 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
     final video = widget.video;
     final episodes = _episodes ?? const <HuangguoEpisode>[];
     final ready = _episodes != null && episodes.isNotEmpty;
+    final watchedAt = _lastWatchedIndex(episodes);
+    if (ready && watchedAt >= 0) _scheduleStripJump(watchedAt);
     return Scaffold(
       backgroundColor: Colors.black,
       // The error state has no cover to hold the back button.
@@ -819,10 +852,20 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
                     padding: EdgeInsets.all(24),
                     child: Center(child: Text('暂无可播放的剧集')),
                   )
-                else
+                else ...[
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                    child: Text(
+                      watchedAt >= 0
+                          ? '已看到第 ${episodes[watchedAt].index} 集，共 ${episodes.length} 集'
+                          : '还没有看过本季，共 ${episodes.length} 集',
+                      style: const TextStyle(color: _accent, fontSize: 13),
+                    ),
+                  ),
                   SizedBox(
                     height: 110,
                     child: ListView.separated(
+                      controller: _episodeStrip,
                       scrollDirection: Axis.horizontal,
                       padding: const EdgeInsets.symmetric(horizontal: 16),
                       itemCount: episodes.length,
@@ -835,6 +878,7 @@ class _ShortDramaDetailScreenState extends State<ShortDramaDetailScreen> {
                       ),
                     ),
                   ),
+                ],
               ],
             ),
     );
