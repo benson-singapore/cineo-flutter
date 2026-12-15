@@ -1435,11 +1435,18 @@ class HubSyncEngine {
       for (var attempt = 0;; attempt++) {
         pages.clear();
         var next = 0;
+        // Page 1 may create a new generation on the Hub (known=0 bumps it). Later pages
+        // must send that generation back, or the Hub bumps again and the baseline changes.
+        var requestGeneration = originalGeneration;
         try {
           while (true) {
-            final current =
-                await api.rebuild(generation: originalGeneration, cursor: next);
+            final current = await api.rebuild(
+                generation: requestGeneration, cursor: next);
             pages.add(current);
+            if (pages.length == 1) {
+              requestGeneration =
+                  (current['generation'] as num?)?.toInt() ?? requestGeneration;
+            }
             if (current['has_more'] != true) break;
             final following = (current['next_seq'] as num?)?.toInt();
             if (following == null || following <= next) {
@@ -1453,6 +1460,12 @@ class HubSyncEngine {
         }
       }
       snapshotSequence = (pages.last['snapshot_seq'] as num?)?.toInt();
+      // Every page must belong to the same snapshot; mixing pages would corrupt local data.
+      final baselineGenerations = pages.map((p) => p['generation']).toSet();
+      final baselineSeqs = pages.map((p) => p['snapshot_seq']).toSet();
+      if (baselineGenerations.length > 1 || baselineSeqs.length > 1) {
+        throw const FormatException('快照基线在分页中发生变化');
+      }
       for (final snapshotPage in pages) {
         generation =
             (snapshotPage['generation'] as num?)?.toInt() ?? generation;
