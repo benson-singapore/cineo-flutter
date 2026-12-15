@@ -14,15 +14,13 @@ import '../../core/platform/picture_in_picture.dart';
 import '../../core/theme/cineo_theme.dart';
 import '../../shared/widgets/media_image.dart';
 import '../settings/m3u8_filter_settings.dart';
+import 'playback_speed_store.dart';
+import 'player_speed.dart';
 
-const List<double> supportedPlaybackSpeeds = <double>[
-  0.5,
-  0.75,
-  1,
-  1.25,
-  1.5,
-  2,
-];
+export 'player_speed.dart';
+
+// Start loading the next episode once this much of the current one is left.
+const Duration _prefetchLead = Duration(seconds: 90);
 
 const int _maxPlaybackInitializationAttempts = 3;
 const Duration _playbackRetryDelay = Duration(milliseconds: 500);
@@ -248,6 +246,14 @@ class PlayerSeasons {
   final Future<PlayerSeasonContent> Function(String seasonId) load;
 }
 
+/// An episode resolved and initialized ahead of time, waiting for the current one to end.
+class _PrefetchedEpisode {
+  const _PrefetchedEpisode({required this.option, required this.controller});
+
+  final PlaybackOption option;
+  final VideoPlayerController controller;
+}
+
 class PlayerScreen extends StatefulWidget {
   const PlayerScreen({
     super.key,
@@ -343,6 +349,7 @@ class PlayerScreen extends StatefulWidget {
 class _PlayerScreenState extends State<PlayerScreen>
     with WidgetsBindingObserver {
   static const _pictureInPicture = PictureInPictureService();
+  final _speedStore = PlaybackSpeedStore();
 
   VideoPlayerController? _controller;
   PlaybackOption? _activeOption;
@@ -358,6 +365,11 @@ class _PlayerScreenState extends State<PlayerScreen>
   Duration? _errorPosition;
   bool _controlsVisible = true;
   double _playbackSpeed = 1;
+  // The next episode, already resolved and initialized while this one plays.
+  _PrefetchedEpisode? _prefetched;
+  // Id of the episode whose prefetch was last attempted, so a failure is not retried every tick.
+  String? _prefetchTriedFor;
+  bool _advancingToNext = false;
   List<String> _qualityNames = const [];
   String? _activeQualityName;
   String? _qualityChoice;
@@ -423,7 +435,18 @@ class _PlayerScreenState extends State<PlayerScreen>
         setState(() => _seasonLabel = label);
       }
     });
-    _loadOption(widget.option, initial: true);
+    unawaited(_startInitialLoad());
+  }
+
+  /// Reads the saved speed first, so the first episode already plays at it.
+  Future<void> _startInitialLoad() async {
+    try {
+      _playbackSpeed = await _speedStore.load();
+    } catch (_) {
+      // Unreadable preferences keep the 1x default.
+    }
+    if (!mounted) return;
+    await _loadOption(widget.option, initial: true);
   }
 
   void _setupAutoRotate() {
@@ -497,6 +520,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     Duration? positionOverride,
   }) async {
     final generation = ++_loadGeneration;
+    // A prefetch was resolved for the previous choice (episode or clarity), so it is stale now.
+    _discardPrefetched();
     final previousController = _controller;
     if (previousController != null) {
       if (savePrevious) await _save();
@@ -790,6 +815,11 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   void _onControllerChanged() {
     if (!mounted) return;
+    final value = _controller?.value;
+    if (value != null && value.isInitialized) {
+      _maybePrefetchNext(value);
+      if (value.isCompleted) unawaited(_playNextAfterEnd());
+    }
     final isPlaying = _controller?.value.isPlaying;
     if (_lastIsPlaying != isPlaying) {
       _lastIsPlaying = isPlaying;
@@ -804,6 +834,132 @@ class _PlayerScreenState extends State<PlayerScreen>
     // labels together with the progress indicator.
     setState(() {});
     _appPictureInPictureOverlay?.markNeedsBuild();
+  }
+
+  /// The episode after the one playing, in the same season and clarity; null at the end.
+  PlaybackOption? get _nextEpisode {
+    final episodes = _episodes;
+    final index = _currentEpisodeIndex + 1;
+    return index < episodes.length ? episodes[index] : null;
+  }
+
+  void _maybePrefetchNext(VideoPlayerValue value) {
+    if (value.duration <= Duration.zero) return;
+    if (value.duration - value.position > _prefetchLead) return;
+    final next = _nextEpisode;
+    if (next == null || _prefetched?.option.id == next.id) return;
+    if (_prefetchTriedFor == next.id) return;
+    unawaited(_prefetchEpisode(next));
+  }
+
+  /// Resolves the address of [next] and initializes its player, keeping it ready
+  /// for [_playNextAfterEnd]. Any failure leaves the normal load path to handle it.
+  Future<void> _prefetchEpisode(PlaybackOption next) async {
+    _prefetchTriedFor = next.id;
+    // Local downloads already load fast from disk; only remote episodes are prefetched.
+    if (widget.localOnly) return;
+    final generation = _loadGeneration;
+    VideoPlayerController? controller;
+    try {
+      final localSource = await localPlaybackSourceForOption(
+        next,
+        widget.localSourceForOption,
+      );
+      if (localSource != null) return;
+      if (!mounted || generation != _loadGeneration) return;
+
+      final resolver = _resolver;
+      final target = resolver == null ? next : await resolver(next);
+      if (!mounted || generation != _loadGeneration) return;
+
+      final urls = playbackUrlCandidatesForOption(
+        target,
+        widget.m3u8FilterSettings?.activeConfig,
+      );
+      if (urls.isEmpty) return;
+      controller = _networkControllerFor(urls.first, target);
+      await controller.initialize().timeout(_playbackInitializationTimeout);
+      if (!mounted || generation != _loadGeneration) return;
+
+      _prefetched = _PrefetchedEpisode(option: target, controller: controller);
+      controller = null;
+    } catch (error) {
+      assert(() {
+        debugPrint('[Cineo][Player] prefetch_failed error=$error');
+        return true;
+      }());
+    } finally {
+      await controller?.dispose();
+    }
+  }
+
+  Future<bool> _hasLocalSource(PlaybackOption option) async {
+    try {
+      final source = await localPlaybackSourceForOption(
+        option,
+        widget.localSourceForOption,
+      );
+      return source != null;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _discardPrefetched() {
+    final prefetched = _prefetched;
+    _prefetched = null;
+    _prefetchTriedFor = null;
+    if (prefetched != null) unawaited(prefetched.controller.dispose());
+  }
+
+  /// Moves to the next episode when this one ends, using the prefetched player when ready.
+  Future<void> _playNextAfterEnd() async {
+    if (_advancingToNext) return;
+    final next = _nextEpisode;
+    if (next == null) return;
+    _advancingToNext = true;
+    try {
+      if (widget.localOnly && !await _hasLocalSource(next)) {
+        // Offline playback stops at the end of the downloaded episodes.
+        return;
+      }
+      final prefetched = _prefetched;
+      if (prefetched != null && prefetched.option.id == next.id) {
+        await _adoptPrefetched(prefetched);
+      } else {
+        await _selectEpisode(next);
+      }
+    } finally {
+      _advancingToNext = false;
+    }
+  }
+
+  /// Swaps in the prefetched player without the loading screen; the old one is disposed after the swap.
+  Future<void> _adoptPrefetched(_PrefetchedEpisode prefetched) async {
+    _prefetched = null;
+    final generation = ++_loadGeneration;
+    await _save();
+    if (!mounted || generation != _loadGeneration) {
+      unawaited(prefetched.controller.dispose());
+      return;
+    }
+    final previous = _controller;
+    previous?.removeListener(_onControllerChanged);
+    _controller = prefetched.controller;
+    _activeOption = prefetched.option;
+    _lastIsPlaying = null;
+    _error = null;
+    _errorPosition = null;
+    prefetched.controller.addListener(_onControllerChanged);
+    unawaited(_refreshQualityNames(prefetched.option));
+    setState(() {});
+    await previous?.dispose();
+    await _finishControllerInitialization(
+      prefetched.controller,
+      prefetched.option,
+      initial: false,
+    );
+    _updatePictureInPictureControls();
   }
 
   PictureInPictureRequest? _pictureInPictureRequest() {
@@ -1041,6 +1197,8 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   Future<void> _setPlaybackSpeed(double speed) async {
     _playbackSpeed = speed;
+    // Saved so the next episode and later plays keep this speed.
+    unawaited(_speedStore.save(speed).catchError((Object _) {}));
     final controller = _initializedController;
     if (controller != null) await controller.setPlaybackSpeed(speed);
     if (mounted) setState(() {});
@@ -1560,6 +1718,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _loadGeneration++;
+    _discardPrefetched();
     _saveTimer?.cancel();
     _controlsHideTimer?.cancel();
     _autoRotateEnabled = false;
